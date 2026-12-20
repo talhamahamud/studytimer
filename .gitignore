@@ -1,0 +1,15 @@
+# PyInstaller output (rebuild with the command in CLAUDE.md)
+build/
+dist/
+*.spec
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Local databases / runtime files (real data lives in %APPDATA%\StudyTimer)
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.wav

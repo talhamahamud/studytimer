@@ -1,0 +1,1330 @@
+"""Study Timer - a small, distraction-free floating Timer & Stopwatch for Windows.
+
+Run:  pythonw timer_app.py      (or double-click "Study Timer.pyw")
+
+Mouse
+  drag anywhere ............ move the window
+  click the time ........... type a duration (25, 1:30:00, 1h30m, 90s ...)
+  wheel over the ring ...... timer -/+ 1 min  (Ctrl = 5 min)
+  wheel over the top bar ... window transparency
+Keys
+  Space start/pause   R reset   L lap / +1 min   T switch tab
+  C compact mode      P pin on top   Up/Down -/+ 1 min   Esc back   Ctrl+Q quit
+"""
+import ctypes
+import datetime
+import queue
+import threading
+import json
+import math
+import os
+import re
+import struct
+import sys
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+import wave
+
+from PIL import Image, ImageDraw, ImageFilter, ImageTk
+
+import db
+
+from engine import (FINISHED, IDLE, PAUSED, RUNNING, Countdown, DailyLog, Stopwatch,
+                    fmt_countdown, fmt_stopwatch, fmt_total, parse_duration, split_stopwatch)
+
+APP_NAME = "Study Timer"
+IS_WIN = sys.platform == "win32"
+
+# ----------------------------------------------------------------------------- theme
+BG_TOP = "#1d1e30"
+BG_BOT = "#141523"
+SURFACE = "#25263b"
+SURFACE_HI = "#30314c"
+TRACK = "#2a2b43"
+TEXT = "#eceaf6"
+MUTED = "#8d8ca9"
+FAINT = "#5f5e7b"
+BORDER = "#34354f"
+ACCENT = {"timer": "#7fd8c3", "stopwatch": "#b8a9f7"}  # soft mint / soft lavender
+DONE = "#f5b79e"                                         # soft peach when time is up
+ON_ACCENT = "#14151f"
+
+FULL_W, FULL_H = 240, 304
+MINI_W, MINI_H = 140, 48
+RING_D, RING_W = 140, 7
+CX, CY = FULL_W // 2, 140
+SEG_X, SEG_W = 10, 130  # Timer | Stopwatch tabs
+PRESETS = [5, 15, 25, 45, 60]
+SS = 3  # supersampling for smooth (anti-aliased) shapes
+
+ICON_RESET = "\ue72c"
+ICON_FLAG, ICON_CLOSE, ICON_PIN = "\ue7c1", "\ue8bb", "\ue718"
+ICON_MINI, ICON_EXPAND, ICON_CLOUD = "\ue73f", "\ue740", "\ue753"
+
+
+# ----------------------------------------------------------------------------- helpers
+def rgb(h):
+    return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def mix(a, b, t):
+    """Blend colour a toward b by t (0..1)."""
+    ra, rb = rgb(a), rgb(b)
+    return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(ra, rb))
+
+
+def settings_dir():
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    path = os.path.join(base, "StudyTimer")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+# ----------------------------------------------------------------------------- drawing
+def img_pill(w, h, fill, alpha=255, outline=None):
+    W, H = w * SS, h * SS
+    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    kw = {"outline": rgb(outline) + (255,), "width": SS} if outline else {}
+    d.rounded_rectangle((0, 0, W - 1, H - 1), radius=H // 2, fill=rgb(fill) + (alpha,), **kw)
+    return im.resize((w, h), Image.LANCZOS)
+
+
+def img_circle(d, fill, alpha=255):
+    D = d * SS
+    im = Image.new("RGBA", (D, D), (0, 0, 0, 0))
+    ImageDraw.Draw(im).ellipse((0, 0, D - 1, D - 1), fill=rgb(fill) + (alpha,))
+    return im.resize((d, d), Image.LANCZOS)
+
+
+def draw_glyph(d, kind, size, color, scale=1.0):
+    """Solid play / pause / check symbols, centred in a size x size box (already supersampled)."""
+    col = rgb(color) + (255,)
+    u = size * scale  # glyph box
+    o = (size - u) / 2
+    P = lambda x, y: (o + x * u, o + y * u)
+    if kind == "play":
+        pts = [P(0.38, 0.29), P(0.38, 0.71), P(0.73, 0.5)]
+        d.polygon(pts, fill=col)
+        d.line(pts + [pts[0]], fill=col, width=int(u * 0.06), joint="curve")
+    elif kind == "pause":
+        r = u * 0.035
+        for x in (0.355, 0.545):
+            d.rounded_rectangle((*P(x, 0.3), *P(x + 0.1, 0.7)), radius=r, fill=col)
+    elif kind == "check":
+        w = int(u * 0.075)
+        pts = [P(0.31, 0.52), P(0.44, 0.65), P(0.7, 0.37)]
+        d.line(pts, fill=col, width=w, joint="curve")
+        for x, y in (pts[0], pts[-1]):
+            d.ellipse((x - w / 2, y - w / 2, x + w / 2, y + w / 2), fill=col)
+
+
+def img_button(d, fill, kind, color):
+    D = d * SS
+    im = Image.new("RGBA", (D, D), (0, 0, 0, 0))
+    dr = ImageDraw.Draw(im)
+    if fill:
+        dr.ellipse((0, 0, D - 1, D - 1), fill=rgb(fill) + (255,))
+    draw_glyph(dr, kind, D, color)
+    return im.resize((d, d), Image.LANCZOS)
+
+
+def img_background(w, h, accent, glow_xy, glow_r, strength=0.13):
+    grad = Image.linear_gradient("L").resize((w, h))
+    base = Image.composite(Image.new("RGB", (w, h), rgb(BG_BOT)),
+                           Image.new("RGB", (w, h), rgb(BG_TOP)), grad)
+    mask = Image.new("L", (w, h), 0)
+    gx, gy = glow_xy
+    ImageDraw.Draw(mask).ellipse((gx - glow_r, gy - glow_r, gx + glow_r, gy + glow_r), fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(glow_r * 0.55)).point(lambda v: int(v * strength))
+    return Image.composite(Image.new("RGB", (w, h), rgb(accent)), base, mask)
+
+
+def ring_pad(width):
+    return width * 2
+
+
+def img_ring(d, width, progress, color, glow=0.55):
+    """Progress ring with round caps and a soft glow. Image is d + 2*pad square."""
+    pad = ring_pad(width)
+    size = d + 2 * pad
+    S, wpx = size * SS, width * SS
+    box = (pad * SS, pad * SS, S - pad * SS - 1, S - pad * SS - 1)
+    track = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    ImageDraw.Draw(track).ellipse(box, outline=rgb(TRACK) + (255,), width=wpx)
+    out = track.resize((size, size), Image.LANCZOS)
+    if progress <= 0.0005:
+        return out
+    arc = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    da = ImageDraw.Draw(arc)
+    col = rgb(color) + (255,)
+    if progress >= 0.9995:
+        da.ellipse(box, outline=col, width=wpx)
+    else:
+        start, end = -90.0, -90.0 + 360.0 * progress
+        da.arc(box, start, end, fill=col, width=wpx)
+        rc = (box[2] - box[0]) / 2 - wpx / 2 + 0.5
+        c = S / 2
+        for ang in (start, end):
+            a = math.radians(ang)
+            px, py = c + rc * math.cos(a), c + rc * math.sin(a)
+            da.ellipse((px - wpx / 2, py - wpx / 2, px + wpx / 2, py + wpx / 2), fill=col)
+    arc = arc.resize((size, size), Image.LANCZOS)
+    if glow > 0:
+        g = arc.filter(ImageFilter.GaussianBlur(width * 1.1))
+        a = g.getchannel("A").point(lambda v: int(v * glow))
+        g.putalpha(a)
+        out = Image.alpha_composite(out, g)
+    return Image.alpha_composite(out, arc)
+
+
+def img_app_icon(size=256):
+    S = size * SS
+    im = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((0, 0, S - 1, S - 1), radius=S // 4, fill=rgb(BG_TOP) + (255,))
+    w = S // 11
+    box = (S * 0.2, S * 0.2, S * 0.8, S * 0.8)
+    d.ellipse(box, outline=rgb(TRACK) + (255,), width=w)
+    d.arc(box, -90, 180, fill=rgb(ACCENT["timer"]) + (255,), width=w)
+    return im.resize((size, size), Image.LANCZOS)
+
+
+def make_chime(path):
+    """A soft three-note chime (sine waves with gentle decay)."""
+    rate = 44100
+    notes = [(0.00, 659.25), (0.16, 783.99), (0.32, 1046.5)]  # E5 G5 C6
+    length = 1.9
+    n = int(rate * length)
+    samples = [0.0] * n
+    for start, freq in notes:
+        s0 = int(start * rate)
+        for i in range(n - s0):
+            t = i / rate
+            env = math.exp(-t * 3.2) * min(1.0, t * 200)
+            samples[s0 + i] += 0.22 * env * (math.sin(2 * math.pi * freq * t)
+                                             + 0.25 * math.sin(4 * math.pi * freq * t))
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"".join(struct.pack("<h", int(max(-1, min(1, v)) * 32000)) for v in samples))
+
+
+# ----------------------------------------------------------------------------- app
+class App:
+    def __init__(self, root, clock=time.monotonic, settings_path=None, sound=True,
+                 tray=False, show_event=None, history_path=None, today=None, db_path=None,
+                 background_sync=True):
+        self.root = root
+        self.hidden = False
+        self._calls = queue.Queue()   # actions from the tray thread, run on the Tk thread
+        self._show_event = show_event  # set by a second launch: "bring the window back"
+        self.tray = None
+        self._tray_title = None
+        self.clock = clock
+        self.settings_path = settings_path or os.path.join(settings_dir(), "settings.json")
+        data_dir = os.path.dirname(self.settings_path)
+        cfg = self._load_settings()
+        # database: main copy here, optional mirrored backup in a folder the user picks
+        self.db_path = db_path or os.path.join(data_dir, db.DB_NAME)
+        self.store = db.Store(self.db_path)
+        self._import_old_history(history_path or os.path.join(data_dir, "history.json"))
+        self.log = DailyLog(self.store.day_totals(), today)
+        self._timer_prev = 0.0      # timer time already credited to today
+        self._timer_session = None  # the timer run being recorded (saved every 30 s)
+        self._last_flush = clock()
+        self.sw_added = 0.0         # stopwatch time already added to today
+        self.backup_dir = cfg.get("backup_dir") or None
+        self.sync_status = None     # result of the last backup (dict from db.sync_backup)
+        self._sync_lock = threading.Lock()
+        self._sync_wanted = threading.Event()
+        self._last_sync_req = -1e9
+        self.background_sync = background_sync
+        if background_sync:
+            threading.Thread(target=self._sync_worker, daemon=True).start()
+        self.timer = Countdown(cfg.get("duration", 25 * 60), clock)
+        self.stopwatch = Stopwatch(clock)
+        self.mode = cfg.get("mode", "timer") if cfg.get("mode") in ACCENT else "timer"
+        self.pinned = bool(cfg.get("pinned", True))
+        self.opacity = float(min(1.0, max(0.35, cfg.get("opacity", 1.0))))
+        self.compact = False
+        self.sound = sound
+        self.editing = None
+        self.pointer_inside = True
+        self._finish_t = None
+        self._chime_jobs = []
+        self._buttons = {}
+        self._group_state = {}
+        self._press = None
+        self._dragging = False
+        self._flash_msg = None
+        self._ring_key = {}
+        self._loop_job = None
+
+        self.scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
+        self._fonts()
+        self._window_setup(cfg)
+        self._images()
+        self._build_full()
+        self._build_mini()
+        self.full.pack()
+        self._apply_geometry(cfg.get("x"), cfg.get("y"))
+        self._bind_keys()
+        self.knob_x = self._knob_target()
+        self.tray_hint_shown = bool(cfg.get("tray_hint_shown", False))
+        if tray:
+            self._start_tray()
+        self._request_sync(force=True)  # also restores from the backup on a fresh install
+        self.render()
+        self.root.deiconify()
+        self.root.after(30, self._win11_style)
+        self._loop()
+
+    # ------------------------------------------------------------------ setup
+    def s(self, v):
+        return int(round(v * self.scale))
+
+    def _fonts(self):
+        fams = set(tkfont.families(self.root))
+
+        def pick(*names):
+            return next((n for n in names if n in fams), "Segoe UI")
+
+        self.f_digit = pick("Segoe UI Variable Display Light", "Segoe UI Light", "Segoe UI")
+        self.f_text = pick("Segoe UI Variable Text Semibold", "Segoe UI Semibold", "Segoe UI")
+        self.f_small = pick("Segoe UI Variable Text", "Segoe UI")
+        self.f_icon = pick("Segoe Fluent Icons", "Segoe MDL2 Assets", "Segoe UI Symbol")
+        F = lambda fam, px: tkfont.Font(self.root, family=fam, size=-self.s(px))
+        self.digit_sizes = [(F(self.f_digit, px), F(self.f_digit, px * 0.5)) for px in (42, 38, 34, 30, 26)]
+        self.mini_digit = (F(self.f_digit, 28), F(self.f_digit, 15))
+        self.font_icon_xs = F(self.f_icon, 8)
+        self.font_tab = F(self.f_text, 11)
+        self.font_chip = F(self.f_text, 11)
+        self.font_sub = F(self.f_small, 10.5)
+        self.font_line = F(self.f_small, 10.5)
+        self.font_icon_s = F(self.f_icon, 11)
+        self.font_icon_m = F(self.f_icon, 13)
+        self.font_icon_l = F(self.f_icon, 16)
+        self.font_plus = F(self.f_text, 12)
+
+    def _window_setup(self, cfg):
+        r = self.root
+        r.withdraw()
+        r.title(APP_NAME)
+        r.overrideredirect(True)
+        r.configure(bg=BG_TOP)
+        r.attributes("-topmost", self.pinned)
+        r.attributes("-alpha", self.opacity)
+        self._icon_img = ImageTk.PhotoImage(img_app_icon(64), master=r)
+        r.iconphoto(True, self._icon_img)
+        try:
+            img_app_icon(256).save(os.path.join(settings_dir(), "icon.ico"),
+                                   sizes=[(16, 16), (32, 32), (48, 48), (256, 256)])
+        except Exception:
+            pass
+        r.protocol("WM_DELETE_WINDOW", self.close)
+
+    def _hwnd(self):
+        try:
+            h = int(self.root.wm_frame(), 16)
+            return h or ctypes.windll.user32.GetParent(self.root.winfo_id())
+        except Exception:
+            return ctypes.windll.user32.GetParent(self.root.winfo_id())
+
+    def _win11_style(self):
+        """Rounded corners, subtle border and a taskbar button for the borderless window."""
+        if not IS_WIN:
+            return
+        try:
+            hwnd = self._hwnd()
+            dwm = ctypes.windll.dwmapi
+            pref = ctypes.c_int(2)  # DWMWCP_ROUND
+            dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), 4)
+            r, g, b = rgb(BORDER)
+            col = ctypes.c_int(r | (g << 8) | (b << 16))
+            dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(col), 4)
+            u = ctypes.windll.user32
+            GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW = -20, 0x40000, 0x80
+            style = u.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            new = (style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+            if new != style:
+                u.SetWindowLongW(hwnd, GWL_EXSTYLE, new)
+                self.root.withdraw()
+                self.root.after(10, self.root.deiconify)
+        except Exception:
+            pass
+
+    def _images(self):
+        s = self.s
+        P = lambda im: ImageTk.PhotoImage(im, master=self.root)
+        W, H = s(FULL_W), s(FULL_H)
+        self.bg_full = {m: P(img_background(W, H, ACCENT[m], (s(CX), s(CY)), s(95))) for m in ACCENT}
+        self.bg_mini = {m: P(img_background(s(MINI_W), s(MINI_H), ACCENT[m], (s(MINI_W / 2), s(MINI_H / 2)),
+                                            s(44), 0.10))
+                        for m in ACCENT}
+        self.bg_sample = {m: "#%02x%02x%02x" % img_background(W, H, ACCENT[m], (s(CX), s(CY)), s(95))
+                          .getpixel((s(CX), s(CY))) for m in ACCENT}
+        self.im_seg = P(img_pill(s(SEG_W), s(26), SURFACE))
+        self.im_knob = P(img_pill(s(SEG_W / 2 - 4), s(22), SURFACE_HI))
+        self.im_tab_hit = P(Image.new("RGBA", (s(SEG_W / 2), s(26)), (0, 0, 0, 0)))
+        self.im_icon_n = P(Image.new("RGBA", (s(22), s(22)), (0, 0, 0, 0)))
+        self.im_icon_h = P(img_circle(s(22), SURFACE_HI))
+        self.im_chip_n = P(img_pill(s(36), s(22), SURFACE))
+        sw_acc = ACCENT["stopwatch"]
+        self.im_add_n = P(img_pill(s(168), s(24), mix(SURFACE, sw_acc, 0.16), outline=mix(SURFACE, sw_acc, 0.45)))
+        self.im_add_h = P(img_pill(s(168), s(24), mix(SURFACE, sw_acc, 0.30), outline=mix(SURFACE, sw_acc, 0.65)))
+        self.im_chip_h = P(img_pill(s(36), s(22), SURFACE_HI))
+        self.im_chip_a = {m: P(img_pill(s(36), s(22), mix(SURFACE, ACCENT[m], 0.22), outline=mix(SURFACE, ACCENT[m], 0.6)))
+                          for m in ACCENT}
+        self.im_sec_n = P(img_circle(s(36), SURFACE))
+        self.im_sec_h = P(img_circle(s(36), SURFACE_HI))
+        self.im_pri = {}
+        for m, c in list(ACCENT.items()) + [("done", DONE)]:
+            for kind in ("play", "pause", "check"):
+                self.im_pri[m, kind] = (P(img_button(s(48), c, kind, ON_ACCENT)),
+                                        P(img_button(s(48), mix(c, "#ffffff", 0.18), kind, ON_ACCENT)))
+        self.im_icon_xs_n = P(Image.new("RGBA", (s(18), s(18)), (0, 0, 0, 0)))
+        self.im_icon_xs_h = P(img_circle(s(18), SURFACE_HI))
+        rp = ring_pad(s(RING_W))
+        self.im_ring = P(Image.new("RGBA", (s(RING_D) + 2 * rp, s(RING_D) + 2 * rp)))
+
+    # ------------------------------------------------------------------ buttons
+    def _add_button(self, c, tag, x, y, imgs, command, group, text=None, font=None,
+                    fill=TEXT, cursor="hand2"):
+        """imgs = (normal, hover) PhotoImages, or None for a text-only button."""
+        items = []
+        if imgs:
+            items.append(c.create_image(x, y, image=imgs[0], tags=(tag, "btn", group)))
+        t = None
+        if text is not None:
+            t = c.create_text(x, y, text=text, font=font, fill=fill, tags=(tag, "btn", group))
+        self._buttons[tag] = dict(canvas=c, img=items[0] if items else None, imgs=imgs,
+                                  text=t, command=command, hover=False)
+
+        def enter(_e, tag=tag):
+            b = self._buttons[tag]
+            b["hover"] = True
+            if b["img"] and b["imgs"]:
+                c.itemconfigure(b["img"], image=b["imgs"][1])
+            c.configure(cursor=cursor)
+
+        def leave(_e, tag=tag):
+            b = self._buttons[tag]
+            b["hover"] = False
+            if b["img"] and b["imgs"]:
+                c.itemconfigure(b["img"], image=b["imgs"][0])
+            c.configure(cursor="")
+
+        c.tag_bind(tag, "<Enter>", enter)
+        c.tag_bind(tag, "<Leave>", leave)
+        return t
+
+    def _set_btn_imgs(self, tag, imgs):
+        b = self._buttons[tag]
+        if b["imgs"] is imgs:
+            return
+        b["imgs"] = imgs
+        b["canvas"].itemconfigure(b["img"], image=imgs[1] if b["hover"] else imgs[0])
+
+    def _set_text(self, c, item, **kw):
+        cur = {k: c.itemcget(item, k) for k in kw}
+        changed = {k: v for k, v in kw.items() if str(cur[k]) != str(v)}
+        if changed:
+            c.itemconfigure(item, **changed)
+
+    def _show(self, c, group, visible):
+        key = (str(c), group)
+        st = "normal" if visible else "hidden"
+        if self._group_state.get(key) != st:
+            self._group_state[key] = st
+            c.itemconfigure(group, state=st)
+
+    # ------------------------------------------------------------------ build
+    def _build_full(self):
+        s = self.s
+        c = self.full = tk.Canvas(self.root, width=s(FULL_W), height=s(FULL_H), bd=0,
+                                  highlightthickness=0, bg=BG_TOP)
+        self.full_bg = c.create_image(0, 0, anchor="nw", image=self.bg_full[self.mode])
+
+        # segmented tabs
+        c.create_image(s(SEG_X), s(12), anchor="nw", image=self.im_seg, tags=("g_top",))
+        self.knob = c.create_image(s(SEG_X + 2), s(14), anchor="nw", image=self.im_knob, tags=("g_top",))
+        self.tab_text = {}
+        for i, (m, label) in enumerate((("timer", "Timer"), ("stopwatch", "Stopwatch"))):
+            x = s(self._tab_center(m))
+            c.create_image(x, s(25), image=self.im_tab_hit, tags=(f"tab_{m}", "btn", "g_top"))
+            self.tab_text[m] = c.create_text(x, s(25), text=label, font=self.font_tab, fill=MUTED,
+                                             tags=(f"tab_{m}", "btn", "g_top"))
+            self._buttons[f"tab_{m}"] = dict(canvas=c, img=None, imgs=None, text=None, hover=False,
+                                             command=lambda m=m: self.switch_mode(m))
+            c.tag_bind(f"tab_{m}", "<Enter>", lambda e: c.configure(cursor="hand2"))
+            c.tag_bind(f"tab_{m}", "<Leave>", lambda e: c.configure(cursor=""))
+        self.tab_dot = c.create_oval(0, 0, 0, 0, outline="", fill=ACCENT["timer"], state="hidden")
+
+        # window icons
+        ic = (self.im_icon_n, self.im_icon_h)
+        self._add_button(c, "b_close", s(FULL_W - 18), s(25), ic, self.close, "g_top",
+                         ICON_CLOSE, self.font_icon_s, MUTED)
+        self.pin_text = self._add_button(c, "b_pin", s(FULL_W - 40), s(25), ic, self.toggle_pin,
+                                         "g_top", ICON_PIN, self.font_icon_s, MUTED)
+        self._add_button(c, "b_mini", s(FULL_W - 62), s(25), ic, self.toggle_compact, "g_top",
+                         ICON_MINI, self.font_icon_s, MUTED)
+        self.cloud_text = self._add_button(c, "b_cloud", s(FULL_W - 84), s(25), ic, self.open_backup_menu,
+                                           "g_top", ICON_CLOUD, self.font_icon_s, FAINT)
+
+        # ring + digits
+        self.ring_item = c.create_image(s(CX), s(CY), image=self.im_ring)
+        self.dig_main = c.create_text(0, 0, text="", fill=TEXT, anchor="sw",
+                                      tags=("digits", "btn"))
+        self.dig_suf = c.create_text(0, 0, text="", fill=MUTED, anchor="sw", tags=("digits", "btn"))
+        self._buttons["digits"] = dict(canvas=c, img=None, imgs=None, text=None, hover=False,
+                                       command=self.edit_start)
+        c.tag_bind("digits", "<Enter>", lambda e: c.configure(
+            cursor="xterm" if self._can_edit() else ""))
+        c.tag_bind("digits", "<Leave>", lambda e: c.configure(cursor=""))
+        self.sub = c.create_text(s(CX), s(CY + 30), text="", font=self.font_sub, fill=MUTED)
+        self.today_item = c.create_text(s(CX), s(CY - 37), text="", font=self.font_sub,
+                                        fill=mix(MUTED, FAINT, 0.35))
+
+        # preset chips (timer, idle)
+        x0 = (FULL_W - (36 * len(PRESETS) + 6 * (len(PRESETS) - 1))) / 2 + 18
+        self.chip_tags = []
+        for i, mins in enumerate(PRESETS):
+            tag = f"chip_{mins}"
+            self._add_button(c, tag, s(x0 + 42 * i), s(232), (self.im_chip_n, self.im_chip_h),
+                             lambda m=mins: self.set_minutes(m), "g_chips", str(mins), self.font_chip, MUTED)
+            self.chip_tags.append((tag, mins))
+        self.line = c.create_text(s(CX), s(232), text="", font=self.font_line, fill=MUTED, tags=("g_line",))
+        self.add_text = self._add_button(c, "b_add", s(CX), s(232), (self.im_add_n, self.im_add_h),
+                                         self.add_stopwatch, "g_add", "", self.font_chip,
+                                         ACCENT["stopwatch"])
+
+        # controls
+        sec = (self.im_sec_n, self.im_sec_h)
+        self._add_button(c, "b_reset", s(CX - 58), s(274), sec, self.reset, "g_ctrl",
+                         ICON_RESET, self.font_icon_m, TEXT)
+        self.pri_icon = "play"
+        self._add_button(c, "b_toggle", s(CX), s(274), self.im_pri[self.mode, "play"],
+                         self.toggle, "g_ctrl")
+        self.third_text = self._add_button(c, "b_third", s(CX + 58), s(274), sec, self.third_action,
+                                           "g_ctrl", "+1", self.font_plus, TEXT)
+        self._bind_canvas(c)
+
+    def _build_mini(self):
+        s = self.s
+        c = self.mini = tk.Canvas(self.root, width=s(MINI_W), height=s(MINI_H), bd=0,
+                                  highlightthickness=0, bg=BG_TOP)
+        self.mini_bg = c.create_image(0, 0, anchor="nw", image=self.bg_mini[self.mode])
+        self.mini_main = c.create_text(0, 0, text="", fill=TEXT, anchor="sw")
+        self.mini_suf = c.create_text(0, 0, text="", fill=MUTED, anchor="sw")
+        # small "expand" icon in the corner, only visible while the mouse is over the pill
+        self._add_button(c, "m_expand", s(MINI_W - 11), s(11), (self.im_icon_xs_n, self.im_icon_xs_h),
+                         self.toggle_compact, "g_mini", ICON_EXPAND, self.font_icon_xs, MUTED)
+        self._bind_canvas(c)
+
+    # ------------------------------------------------------------------ input
+    def _bind_canvas(self, c):
+        c.bind("<ButtonPress-1>", self._on_press)
+        c.bind("<B1-Motion>", self._on_motion)
+        c.bind("<ButtonRelease-1>", self._on_release)
+        c.bind("<Double-Button-1>", self._on_double)
+        c.bind("<MouseWheel>", self._on_wheel)
+
+    def _tag_under_pointer(self, c):
+        for item in c.find_withtag("current"):
+            tags = c.gettags(item)
+            if "btn" in tags:
+                return next(t for t in tags if t in self._buttons)
+        return None
+
+    def _on_press(self, e):
+        self.root.focus_force()
+        if self.editing:
+            self.edit_commit()
+        self._press = (e.x_root, e.y_root, *self._win_pos(),
+                       self._tag_under_pointer(e.widget))
+        self._dragging = False
+
+    def _on_motion(self, e):
+        if not self._press:
+            return
+        x0, y0, wx, wy, _tag = self._press
+        dx, dy = e.x_root - x0, e.y_root - y0
+        if not self._dragging and abs(dx) + abs(dy) > 4:
+            self._dragging = True
+        if self._dragging:
+            self.root.geometry(f"+{wx + dx}+{wy + dy}")
+
+    def _on_release(self, e):
+        press, self._press = self._press, None
+        if self._dragging:
+            self._dragging = False
+            self._save_settings()
+            return
+        if not press:
+            return
+        tag = self._tag_under_pointer(e.widget)
+        if self.timer.state == FINISHED and tag not in ("b_close", "b_pin", "b_mini", "b_cloud", "m_expand", "b_third"):
+            self.dismiss()
+            return
+        if tag and tag == press[4]:
+            self._buttons[tag]["command"]()
+
+    def _on_double(self, e):
+        if self.compact and not self._tag_under_pointer(e.widget):
+            self._press = None
+            self.toggle_compact()
+            return
+        # Tk sends the 2nd click of a fast double-click here instead of <ButtonPress-1>:
+        # treat it as a normal press so quick repeated clicks (e.g. "+1" twice) all count.
+        self._on_press(e)
+
+    def _on_wheel(self, e):
+        step = 1 if e.delta > 0 else -1
+        if self.compact or e.y < self.s(44):
+            self.set_opacity(self.opacity + 0.05 * step)
+        elif self.mode == "timer" and self.timer.state == IDLE and not self.editing:
+            ctrl = e.state & 0x0004
+            self.timer.adjust(step * (300 if ctrl else 60))
+            self.render()
+
+    def _bind_keys(self):
+        r = self.root
+
+        def key(fn):
+            def handler(_e):
+                if self.editing:
+                    return None
+                fn()
+                return "break"
+            return handler
+
+        for seq, fn in (("<space>", self.toggle), ("<r>", self.reset), ("<R>", self.reset),
+                        ("<l>", self.third_action), ("<L>", self.third_action),
+                        ("<t>", self.next_mode), ("<T>", self.next_mode), ("<Tab>", self.next_mode),
+                        ("<c>", self.toggle_compact), ("<C>", self.toggle_compact),
+                        ("<p>", self.toggle_pin), ("<P>", self.toggle_pin),
+                        ("<a>", self.add_stopwatch), ("<A>", self.add_stopwatch),
+                        ("<Up>", lambda: self.arrow(60)), ("<Down>", lambda: self.arrow(-60)),
+                        ("<Return>", self.edit_start), ("<Escape>", self.escape)):
+            r.bind(seq, key(fn))
+        r.bind("<Control-q>", lambda e: self.quit())
+        r.bind("<Alt-F4>", lambda e: self.close())
+
+    # ------------------------------------------------------------------ actions
+    def switch_mode(self, mode):
+        if mode not in ACCENT or mode == self.mode:
+            return
+        self.edit_cancel()
+        self.mode = mode
+        self.full.itemconfigure(self.full_bg, image=self.bg_full[mode])
+        self.mini.itemconfigure(self.mini_bg, image=self.bg_mini[mode])
+        self._ring_key.clear()
+        self.render()
+
+    def next_mode(self):
+        self.switch_mode("stopwatch" if self.mode == "timer" else "timer")
+
+    def toggle(self):
+        if self.mode == "timer":
+            if self.timer.state == FINISHED:
+                self.dismiss()
+            else:
+                self.timer.toggle()
+        else:
+            self.stopwatch.toggle()
+        self.render()
+
+    def reset(self):
+        if self.mode == "timer":
+            self._credit_timer()  # time worked before a reset still counts
+            self.dismiss() if self.timer.state == FINISHED else self.timer.reset()
+        else:
+            self.stopwatch.reset()
+            self.sw_added = 0.0
+        self.render()
+
+    def third_action(self):
+        if self.mode == "timer":
+            if self.timer.state == FINISHED:
+                self._stop_chime()
+                self._finish_t = None
+            self.timer.add_time(60)
+        else:
+            self.stopwatch.lap()
+        self.render()
+
+    def set_minutes(self, minutes):
+        if self.timer.state == IDLE:
+            self.timer.set_duration(minutes * 60)
+            self._save_settings()
+            self.render()
+
+    def arrow(self, delta):
+        if self.mode == "timer" and self.timer.state == IDLE:
+            self.timer.adjust(delta)
+            self.render()
+
+    def toggle_pin(self):
+        self.pinned = not self.pinned
+        self.root.attributes("-topmost", self.pinned)
+        self._save_settings()
+        self.render()
+
+    def set_opacity(self, value):
+        self.opacity = round(min(1.0, max(0.35, value)), 2)
+        self.root.attributes("-alpha", self.opacity)
+        self.flash(f"opacity {int(self.opacity * 100)}%")
+        self._save_settings()
+
+    def toggle_compact(self):
+        self.edit_cancel()
+        x, y = self._win_pos()
+        self.compact = not self.compact
+        (self.full if self.compact else self.mini).pack_forget()
+        (self.mini if self.compact else self.full).pack()
+        self._ring_key.clear()
+        self._apply_geometry(x, y)
+        self.render()
+
+    def escape(self):
+        if self.timer.state == FINISHED:
+            self.dismiss()
+        elif self.compact:
+            self.toggle_compact()
+
+    def dismiss(self):
+        self._stop_chime()
+        self._finish_t = None
+        if self.timer.state == FINISHED:
+            self.timer.reset()
+        self.render()
+
+    def flash(self, msg, ms=1400):
+        self._flash_msg = (msg, self.clock() + ms / 1000)
+        self.render()
+
+    # ------------------------------------------------------------------ editing the timer
+    def _can_edit(self):
+        return self.mode == "timer" and self.timer.state == IDLE and not self.compact
+
+    def edit_start(self):
+        if not self._can_edit() or self.editing:
+            return
+        s = self.s
+        e = tk.Entry(self.full, font=self.digit_sizes[2][0], justify="center", bd=0,
+                     relief="flat", highlightthickness=0, width=7,
+                     bg=self.bg_sample[self.mode], fg=TEXT, insertbackground=ACCENT[self.mode],
+                     selectbackground=mix(SURFACE_HI, ACCENT[self.mode], 0.35), selectforeground=TEXT)
+        e.insert(0, fmt_countdown(self.timer.duration))
+        e.select_range(0, "end")
+        e.icursor("end")
+        win = self.full.create_window(s(CX), s(CY - 6), window=e, width=s(118))
+        self.editing = (e, win)
+        e.bind("<Return>", lambda _e: (self.edit_commit(), "break")[1])
+        e.bind("<KP_Enter>", lambda _e: (self.edit_commit(), "break")[1])
+        e.bind("<Escape>", lambda _e: (self.edit_cancel(), "break")[1])
+        e.focus_force()
+        self.render()
+
+    def edit_commit(self):
+        if not self.editing:
+            return
+        value = parse_duration(self.editing[0].get())
+        self.edit_cancel()
+        if value is None:
+            self.flash("try 25, 1:30:00 or 90s", 2200)
+        else:
+            self.timer.set_duration(value)
+            self._save_settings()
+        self.render()
+
+    def edit_cancel(self):
+        if not self.editing:
+            return
+        e, win = self.editing
+        self.editing = None
+        self.full.delete(win)
+        e.destroy()
+        self.root.focus_force()
+        self.render()
+
+    # ------------------------------------------------------------------ finish + sound
+    def _on_finish(self):
+        self._finish_t = self.clock()
+        if self.mode != "timer":
+            self.switch_mode("timer")
+        try:
+            self.hidden = False
+            self.root.deiconify()
+            self.root.lift()
+            if not self.pinned:
+                self.root.attributes("-topmost", True)
+                self.root.after(1500, lambda: self.root.attributes("-topmost", self.pinned))
+        except tk.TclError:
+            pass
+        if self.sound:
+            for i in range(3):
+                self._chime_jobs.append(self.root.after(i * 2300, self._play_chime))
+
+    def _play_chime(self):
+        if not IS_WIN:
+            self.root.bell()
+            return
+        try:
+            import winsound
+            path = os.path.join(settings_dir(), "chime.wav")
+            if not os.path.exists(path):
+                make_chime(path)
+            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        except Exception:
+            self.root.bell()
+
+    def _stop_chime(self):
+        for job in self._chime_jobs:
+            try:
+                self.root.after_cancel(job)
+            except tk.TclError:
+                pass
+        self._chime_jobs = []
+        if IS_WIN and self.sound:
+            try:
+                import winsound
+                winsound.PlaySound(None, 0)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ rendering
+    def _knob_target(self):
+        return self.s(SEG_X + 2 + (0 if self.mode == "timer" else SEG_W / 2))
+
+    @staticmethod
+    def _tab_center(mode):
+        return SEG_X + SEG_W / 4 + (SEG_W / 2 if mode == "stopwatch" else 0)
+
+    def _place_digits(self, c, main_item, suf_item, x, baseline, align, main, suffix, fonts, max_w):
+        for fm, fs in fonts:
+            w = fm.measure(main) + (fs.measure(suffix) if suffix else 0)
+            if w <= max_w:
+                break
+        x0 = x - w / 2 if align == "center" else x
+        self._set_text(c, main_item, text=main, font=fm)
+        self._set_text(c, suf_item, text=suffix, font=fs)
+        c.coords(main_item, x0, baseline + fm.metrics("descent"))
+        c.coords(suf_item, x0 + fm.measure(main), baseline + fs.metrics("descent"))
+
+    def _ring(self, which, photo, d, width, progress, color, glow):
+        key = (round(progress * 1440), color, round(glow, 2))
+        if self._ring_key.get(which) != key:
+            self._ring_key[which] = key
+            photo.paste(img_ring(d, width, progress, color, glow))
+
+    def _view_state(self):
+        """Everything both views need: (progress, colour, main, suffix, subtitle, running, glow)."""
+        now = self.clock()
+        if self.mode == "timer":
+            t = self.timer
+            if t.state == FINISHED:
+                pulse = 0.5 + 0.5 * math.sin((now - (self._finish_t or now)) * 4.0)
+                return 1.0, DONE, "00:00", "", "time's up", False, 0.35 + 0.6 * pulse
+            prog = 1.0 if t.state == IDLE else t.progress
+            sub = {IDLE: "click or scroll to set", RUNNING: "focus", PAUSED: "paused"}[t.state]
+            return prog, ACCENT["timer"], fmt_countdown(t.remaining), "", sub, t.state == RUNNING, 0.55
+        sw = self.stopwatch
+        e = sw.elapsed
+        main, suf = split_stopwatch(e)
+        sub = "running" if sw.running else ("paused" if e > 0 else "stopwatch")
+        if sw.laps:
+            sub = f"lap {len(sw.laps) + 1}" if sw.running else sub
+        return (e % 60) / 60, ACCENT["stopwatch"], main, suf, sub, sw.running, 0.55
+
+    def render(self):
+        finished = self.timer.update()
+        self._credit_timer()
+        if finished:
+            self._end_timer_session()
+            self._on_finish()
+        if self._flash_msg and self.clock() > self._flash_msg[1]:
+            self._flash_msg = None
+        if self.compact:
+            self._render_mini()
+        else:
+            self._render_full()
+
+    def _render_full(self):
+        c, s = self.full, self.s
+        prog, color, main, suf, sub, running, glow = self._view_state()
+        finished = self.mode == "timer" and self.timer.state == FINISHED
+        acc = ACCENT[self.mode]
+
+        self._ring("full", self.im_ring, s(RING_D), s(RING_W), prog, color, glow)
+        editing = bool(self.editing)
+        self._show(c, "digits", not editing)
+        self._place_digits(c, self.dig_main, self.dig_suf, s(CX), s(CY + 8), "center", main, suf,
+                           self.digit_sizes, s(116))
+        if self._flash_msg:
+            sub = self._flash_msg[0]
+        elif editing:
+            sub = "enter to set · esc to cancel"
+        self._set_text(c, self.sub, text=sub, fill=DONE if finished else MUTED)
+        self._set_text(c, self.today_item, text="today " + fmt_total(self.log.today))
+
+        # tabs
+        target = self._knob_target()
+        self.knob_x += (target - self.knob_x) * 0.45
+        if abs(target - self.knob_x) < 0.6:
+            self.knob_x = target
+        c.coords(self.knob, self.knob_x, s(14))
+        for m, item in self.tab_text.items():
+            self._set_text(c, item, fill=TEXT if m == self.mode else MUTED)
+        other = "stopwatch" if self.mode == "timer" else "timer"
+        other_running = self.stopwatch.running if other == "stopwatch" else self.timer.state == RUNNING
+        if other_running:
+            # measured from the font, not bbox(): bbox() is None while the top bar is hidden
+            label = c.itemcget(self.tab_text[other], "text")
+            right = s(self._tab_center(other)) + self.font_tab.measure(label) / 2
+            r = s(2.5)
+            c.coords(self.tab_dot, right + s(3), s(25) - r - s(5), right + s(3) + 2 * r, s(25) - s(5) + r)
+            self._set_text(c, self.tab_dot, fill=ACCENT[other])
+        self._set_text(c, self.pin_text, fill=acc if self.pinned else FAINT)
+        if not self.backup_dir:
+            cloud = FAINT
+        elif self.sync_status and not self.sync_status["ok"]:
+            cloud = DONE
+        else:
+            cloud = acc if self.sync_status else MUTED
+        self._set_text(c, self.cloud_text, fill=cloud)
+
+        # chips / info line
+        idle_timer = self.mode == "timer" and self.timer.state == IDLE
+        for tag, mins in self.chip_tags:
+            active = self.timer.duration == mins * 60
+            self._set_btn_imgs(tag, (self.im_chip_a[self.mode], self.im_chip_a[self.mode]) if active
+                               else (self.im_chip_n, self.im_chip_h))
+            self._set_text(c, self._buttons[tag]["text"], fill=acc if active else MUTED)
+        if self.mode == "timer":
+            st = self.timer.state
+            if st == RUNNING:
+                end = time.localtime(time.time() + self.timer.remaining)
+                line = "ends at " + time.strftime("%I:%M %p", end).lstrip("0")
+            elif st == PAUSED:
+                line = f"{fmt_countdown(self.timer.remaining)} of {fmt_countdown(self.timer.duration)} left"
+            elif st == FINISHED:
+                line = "click anywhere to dismiss"
+            else:
+                line = ""
+        else:
+            laps = self.stopwatch.laps
+            line = "   ".join(f"lap {i + 1}  {fmt_stopwatch(laps[i][0])}"
+                              for i in range(len(laps) - 1, max(-1, len(laps) - 3), -1))
+        self._set_text(c, self.line, text=line, fill=DONE if finished else MUTED)
+
+        chrome = self.pointer_inside or not running or editing
+        self._show(c, "g_top", chrome)
+        self._show(c, self.tab_dot, other_running and chrome)
+        self._show(c, "g_ctrl", chrome)
+        self._show(c, "g_chips", idle_timer and chrome)
+        show_add = (self.mode == "stopwatch" and not self.stopwatch.running
+                    and self.sw_unadded() >= 1 and chrome)
+        if show_add:
+            self._set_text(c, self.add_text,
+                           text=f"+ add {split_stopwatch(self.sw_unadded())[0]} to today")
+        self._show(c, "g_add", show_add)
+        self._show(c, "g_line", not idle_timer and not show_add)
+
+        # buttons
+        self.pri_icon = "check" if finished else ("pause" if running else "play")
+        self._set_btn_imgs("b_toggle", self.im_pri["done" if finished else self.mode, self.pri_icon])
+        if self.mode == "timer":
+            self._set_text(c, self.third_text, text="+1", font=self.font_plus)
+        else:
+            self._set_text(c, self.third_text, text=ICON_FLAG, font=self.font_icon_m)
+
+    def _render_mini(self):
+        c, s = self.mini, self.s
+        prog, color, main, suf, sub, running, glow = self._view_state()
+        finished = self.mode == "timer" and self.timer.state == FINISHED
+        # just the time: bright while running, softer when paused, peach when time is up
+        col = DONE if finished else (TEXT if running else mix(MUTED, TEXT, 0.35))
+        self._set_text(c, self.mini_main, fill=col)
+        self._place_digits(c, self.mini_main, self.mini_suf, s(MINI_W / 2), s(MINI_H / 2) + s(10),
+                           "center", main, suf, [self.mini_digit], s(124))
+        self._show(c, "g_mini", self.pointer_inside)
+
+    def _update_pointer(self):
+        try:
+            px, py = self.root.winfo_pointerxy()
+            x, y = self.root.winfo_rootx(), self.root.winfo_rooty()
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+            self.pointer_inside = x <= px < x + w and y <= py < y + h
+        except tk.TclError:
+            pass
+
+    def _loop(self):
+        # schedule the next frame first, so one bad frame can never freeze the clock
+        self._loop_job = self.root.after(33, self._loop)
+        while not self._calls.empty():
+            self._calls.get_nowait()()
+        if self._show_event and ctypes.windll.kernel32.WaitForSingleObject(self._show_event, 0) == 0:
+            self.show()  # the app was launched again (e.g. from the taskbar): bring it back
+        if self.hidden:
+            self.render()  # keep the timer ticking (and finishing) while in the tray
+        else:
+            self._update_pointer()
+            self.render()
+        self._update_tray_title()
+
+    # ------------------------------------------------------------------ geometry + settings
+    def _apply_geometry(self, x=None, y=None):
+        s = self.s
+        w, h = (s(MINI_W), s(MINI_H)) if self.compact else (s(FULL_W), s(FULL_H))
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        if x is None or y is None:
+            x, y = sw - w - s(32), s(72)
+        vx, vy = self.root.winfo_vrootx(), self.root.winfo_vrooty()
+        vw = max(sw, self.root.winfo_vrootwidth())
+        vh = max(sh, self.root.winfo_vrootheight())
+        x = int(min(max(x, vx), vx + vw - w))
+        y = int(min(max(y, vy), vy + vh - h))
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _load_settings(self):
+        return self._load_json(self.settings_path)
+
+    @staticmethod
+    def _load_json(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    # ------------------------------------------------------------------ worked-today total
+    def _import_old_history(self, path):
+        """One time: move the totals from the old history.json into the database."""
+        if os.path.exists(path) and not self.store.get_meta("imported_history"):
+            self.store.import_day_totals(self._load_json(path))
+            self.store.set_meta("imported_history", db.now_iso())
+            try:
+                os.replace(path, path + ".imported")
+            except OSError:
+                pass
+
+    def _credit_timer(self):
+        """Add the timer time that ran since the last call to today's total and to the
+        current session. Uses the timer's own progress, so pauses and PC sleep beyond the
+        end never count."""
+        used = self.timer.elapsed
+        if used > self._timer_prev:
+            delta = used - self._timer_prev
+            day = self.log._today()
+            ses = self._timer_session
+            if ses is None or ses["day"] != day:  # a new run, or it is past midnight
+                if ses:
+                    self._flush_session()
+                ses = self._timer_session = dict(
+                    id=db.new_id(), day=day, seconds=0.0, planned=float(self.timer.base),
+                    started_at=(datetime.datetime.now() - datetime.timedelta(seconds=delta))
+                    .isoformat(timespec="seconds"))
+            ses["seconds"] += delta
+            ses["dirty"] = True
+            self.log.add(delta)
+        elif used < self._timer_prev:  # the timer was reset or restarted: that run is over
+            self._end_timer_session()
+        self._timer_prev = used
+        if self._timer_session and self._timer_session.get("dirty") and self.clock() - self._last_flush >= 30:
+            self._flush_session()
+
+    def _flush_session(self, force_sync=False):
+        """Write the current timer run to the database."""
+        ses = self._timer_session
+        self._last_flush = self.clock()
+        if ses and ses.get("dirty") and ses["seconds"] > 0:
+            ses["dirty"] = False
+            try:
+                self.store.save_session(ses["id"], "timer", ses["day"], ses["started_at"], db.now_iso(),
+                                        ses["seconds"], ses["planned"])
+            except Exception:
+                ses["dirty"] = True  # try again next time
+            self._request_sync(force=force_sync)
+
+    def _end_timer_session(self):
+        self._flush_session(force_sync=True)
+        self._timer_session = None
+
+    def sw_unadded(self):
+        return max(0.0, self.stopwatch.elapsed - self.sw_added)
+
+    def add_stopwatch(self):
+        """Add the stopwatch time not yet added to today's total (user's choice)."""
+        extra = self.sw_unadded()
+        if extra < 1:
+            return
+        now = datetime.datetime.now()
+        try:
+            self.store.save_session(db.new_id(), "stopwatch", self.log._today(),
+                                    (now - datetime.timedelta(seconds=extra)).isoformat(timespec="seconds"),
+                                    now.isoformat(timespec="seconds"), extra, None)
+        except Exception:
+            self.flash("could not save - try again", 2200)
+            return
+        self.log.add(extra)
+        self.sw_added = self.stopwatch.elapsed
+        self._request_sync(force=True)
+        self.flash(f"added {split_stopwatch(extra)[0]} to today", 1800)
+
+    # ------------------------------------------------------------------ backup copy
+    def _request_sync(self, force=False):
+        """Ask for the backup to be brought up to date (at most every 5 min unless forced)."""
+        if not self.backup_dir:
+            return
+        if not force and self.clock() - self._last_sync_req < 300:
+            return
+        self._last_sync_req = self.clock()
+        if self.background_sync:
+            self._sync_wanted.set()
+        else:
+            self._on_sync(self._run_sync())
+
+    def _run_sync(self):
+        folder = self.backup_dir
+        if not folder:
+            return None
+        with self._sync_lock:
+            return db.sync_backup(self.db_path, folder)
+
+    def _sync_worker(self):
+        """Background thread: never touches Tk, hands results back through self._calls."""
+        while True:
+            self._sync_wanted.wait()
+            self._sync_wanted.clear()
+            result = self._run_sync()
+            self._calls.put(lambda r=result: self._on_sync(r))
+
+    def _on_sync(self, result):
+        if result is None:
+            return
+        self.sync_status = result
+        if result["mode"] == "restored":
+            self.log = DailyLog(self.store.day_totals(), self.log._today)
+            self.flash("data restored from backup", 2600)
+
+    def set_backup_dir(self, folder):
+        folder = os.path.normpath(folder) if folder else None
+        self.backup_dir = folder
+        self.sync_status = None
+        self._save_settings()
+        if folder:
+            self._flush_session()
+            self._request_sync(force=True)
+            self.flash("backup on", 1600)
+        else:
+            self.flash("backup off", 1600)
+
+    def choose_backup_dir(self):
+        from tkinter import filedialog
+        start = self.backup_dir or db.detect_google_drive() or os.path.expanduser("~")
+        self.root.attributes("-topmost", False)  # so the dialog isn't hidden behind us
+        try:
+            folder = filedialog.askdirectory(parent=self.root, initialdir=start, mustexist=True,
+                                             title="Choose a folder for the backup (e.g. your Google Drive)")
+        finally:
+            self.root.attributes("-topmost", self.pinned)
+        if folder:
+            self.set_backup_dir(folder)
+
+    def backup_status_text(self):
+        if not self.backup_dir:
+            return "Backup is off"
+        r = self.sync_status
+        if r is None:
+            return "Backing up..."
+        if not r["ok"]:
+            return "Last backup failed: " + r["error"][:70]
+        when = r["at"][11:16]
+        return f"Last backup {when}  ({'restored' if r['mode'] == 'restored' else 'up to date'})"
+
+    def open_backup_menu(self):
+        m = tk.Menu(self.root, tearoff=0)
+        if self.backup_dir:
+            m.add_command(label="Backup folder:  " + self.backup_dir, state="disabled")
+        m.add_command(label=self.backup_status_text(), state="disabled")
+        m.add_separator()
+        m.add_command(label="Change backup folder..." if self.backup_dir else "Choose backup folder...",
+                      command=self.choose_backup_dir)
+        if self.backup_dir:
+            m.add_command(label="Back up now", command=lambda: self._request_sync(force=True))
+            m.add_command(label="Turn off backup", command=lambda: self.set_backup_dir(None))
+        m.add_separator()
+        m.add_command(label="Open data folder", command=self.open_data_folder)
+        self.backup_menu = m
+        x, y = self.root.winfo_pointerxy()
+        try:
+            m.tk_popup(x, y)
+        finally:
+            m.grab_release()
+
+    def open_data_folder(self):
+        try:
+            os.startfile(os.path.dirname(self.db_path))
+        except Exception:
+            pass
+
+    def _win_pos(self):
+        """Window position from the geometry we last set (winfo_x can lag behind a move)."""
+        m = re.search(r"([+-]-?\d+)([+-]-?\d+)$", self.root.geometry())
+        if m:
+            return int(m.group(1).replace("+-", "-")), int(m.group(2).replace("+-", "-"))
+        return self.root.winfo_x(), self.root.winfo_y()
+
+    def _save_settings(self):
+        x, y = self._win_pos()
+        data = dict(x=x, y=y, mode=self.mode, duration=self.timer.base, pinned=self.pinned,
+                    opacity=self.opacity, tray_hint_shown=getattr(self, "tray_hint_shown", False),
+                    backup_dir=self.backup_dir)
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------------ tray / background
+    def close(self):
+        """The x button: keep running in the system tray (or quit if there is no tray)."""
+        if not self.tray:
+            self.quit()
+            return
+        self.edit_cancel()
+        self._save_settings()
+        self._flush_session(force_sync=True)
+        self.root.withdraw()
+        self.hidden = True
+        if not self.tray_hint_shown:
+            self.tray_hint_shown = True
+            self._save_settings()
+            try:
+                self.tray.notify("Still running here. Click the icon to show it again, "
+                                 "right-click to quit.", APP_NAME)
+            except Exception:
+                pass
+
+    def show(self):
+        if self.hidden:
+            self.hidden = False
+            self.root.deiconify()
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        if not self.pinned:
+            self.root.after(300, lambda: self.root.attributes("-topmost", False))
+        self.root.focus_force()
+
+    def toggle_visible(self):
+        self.close() if not self.hidden else self.show()
+
+    def _start_tray(self):
+        try:
+            import pystray
+        except Exception:
+            return
+        later = lambda fn: (lambda *_a: self._calls.put(fn))
+        menu = pystray.Menu(
+            pystray.MenuItem(lambda _i: "Show" if self.hidden else "Hide", later(self.toggle_visible),
+                             default=True),
+            pystray.MenuItem(lambda _i: "Pause" if self._active_running() else "Start", later(self.toggle)),
+            pystray.MenuItem("Reset", later(self.reset)),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Quit Study Timer", later(self.quit)),
+        )
+        self.tray = pystray.Icon("StudyTimer", img_app_icon(64), APP_NAME, menu)
+        threading.Thread(target=self.tray.run, daemon=True).start()
+
+    def _active_running(self):
+        return self.timer.state == RUNNING if self.mode == "timer" else self.stopwatch.running
+
+    def _update_tray_title(self):
+        if not self.tray:
+            return
+        if self.timer.state == FINISHED:
+            title = f"{APP_NAME} - time's up"
+        elif self.timer.state in (RUNNING, PAUSED):
+            word = "left" if self.timer.state == RUNNING else "left (paused)"
+            title = f"{APP_NAME} - {fmt_countdown(self.timer.remaining)} {word}"
+        elif self.stopwatch.running or self.stopwatch.elapsed > 0:
+            title = f"{APP_NAME} - stopwatch {split_stopwatch(self.stopwatch.elapsed)[0]}"
+        else:
+            title = APP_NAME
+        title += f"\ntoday {fmt_total(self.log.today)}"
+        if title != self._tray_title:
+            self._tray_title = title
+            try:
+                self.tray.title = title
+            except Exception:
+                pass
+
+    def quit(self):
+        self._credit_timer()
+        self._flush_session()
+        self._save_settings()
+        if self.backup_dir:
+            try:
+                self._on_sync(self._run_sync())  # final backup before exiting
+            except Exception:
+                pass
+        self.store.close()
+        self._stop_chime()
+        if self._loop_job:
+            self.root.after_cancel(self._loop_job)
+        if self.tray:
+            try:
+                self.tray.stop()
+            except Exception:
+                pass
+        self.root.destroy()
+
+
+# ----------------------------------------------------------------------------- entry
+def enable_dpi_awareness():
+    if not IS_WIN:
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def single_instance():
+    """Returns the 'show' event for this (first) instance, or None if another copy is
+    already running - in that case it has been asked to show its window."""
+    if not IS_WIN:
+        return None
+    k = ctypes.windll.kernel32
+    k.CreateMutexW.restype = ctypes.c_void_p
+    k.CreateEventW.restype = ctypes.c_void_p
+    k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k.SetEvent.argtypes = [ctypes.c_void_p]
+    mutex = k.CreateMutexW(None, False, "Local\\StudyTimer.SingleInstance")
+    already = k.GetLastError() == 183  # ERROR_ALREADY_EXISTS
+    event = k.CreateEventW(None, False, False, "Local\\StudyTimer.Show")  # auto-reset
+    if already:
+        k.SetEvent(event)
+        sys.exit(0)
+    single_instance.mutex = mutex  # keep the handle alive for the life of the process
+    return event
+
+
+def main():
+    enable_dpi_awareness()
+    show_event = single_instance()
+    root = tk.Tk()
+    App(root, tray=True, show_event=show_event)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

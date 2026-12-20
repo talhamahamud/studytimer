@@ -1,0 +1,737 @@
+"""Drives the real window: simulated mouse clicks/keys + a fake clock.
+
+Set SHOTS=<folder> to also save screenshots of each state.
+"""
+import json
+import os
+import sys
+import tempfile
+import tkinter as tk
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import db
+import timer_app
+from engine import FINISHED, IDLE, PAUSED, RUNNING
+
+SHOTS = os.environ.get("SHOTS")
+
+
+class Clock:
+    def __init__(self):
+        self.t = 5000.0
+
+    def __call__(self):
+        return self.t
+
+
+class UITest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        timer_app.enable_dpi_awareness()
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.cfg = os.path.join(self.tmp, "settings.json")
+        self.clock = Clock()
+        self.root = tk.Tk()
+        self.errors = []
+        self.root.report_callback_exception = lambda *exc: self.errors.append(exc)
+        self.day = ["2026-12-20"]
+        self.app = timer_app.App(self.root, clock=self.clock, settings_path=self.cfg, sound=False,
+                                 today=lambda: self.day[0], background_sync=False)
+        self.app._update_pointer = lambda: None  # pretend the mouse is over the window
+        self.app.pointer_inside = True
+        self.settle()
+        self.foreground()
+
+    def settle(self, ms=150):
+        """Let the startup window styling (hide/show for the taskbar button) finish."""
+        done = []
+        self.root.after(ms, lambda: done.append(1))
+        while not done:
+            self.root.update()
+        self.pump()
+
+    def foreground(self):
+        """Bring the test window to the front so it gets keyboard focus (Windows only allows
+        this right after a key press, so tap Alt first)."""
+        import ctypes
+        u = ctypes.windll.user32
+        u.keybd_event(0x12, 0, 0, 0)
+        u.keybd_event(0x12, 0, 2, 0)
+        u.SetForegroundWindow(self.app._hwnd())
+        self.root.focus_force()
+        self.pump()
+
+    def tearDown(self):
+        self.assertEqual(self.errors, [], "an error happened inside a Tk callback")
+        try:
+            if self.app._loop_job and self.root.winfo_exists():
+                self.root.after_cancel(self.app._loop_job)
+            self.root.update()
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    # -- helpers
+    def pump(self, n=3):
+        for _ in range(n):
+            self.root.update()
+
+    def canvas(self):
+        return self.app.mini if self.app.compact else self.app.full
+
+    def click(self, tag, double=False):
+        c = self.canvas()
+        items = [i for i in c.find_withtag(tag) if c.itemcget(i, "state") != "hidden"]
+        self.assertTrue(items, f"{tag} is not visible")
+        x1, y1, x2, y2 = c.bbox(*items)
+        x, y = (x1 + x2) // 2, (y1 + y2) // 2
+        c.event_generate("<Motion>", x=x, y=y)
+        c.event_generate("<ButtonPress-1>", x=x, y=y)
+        c.event_generate("<ButtonRelease-1>", x=x, y=y)
+        if double:
+            c.event_generate("<Double-Button-1>", x=x, y=y)
+        self.pump()
+
+    def key(self, keysym):
+        self.root.focus_force()
+        self.pump()
+        self.root.event_generate(f"<KeyPress-{keysym}>")
+        self.pump()
+
+    def wheel(self, delta, y=140, state=0):
+        c = self.canvas()
+        c.event_generate("<MouseWheel>", x=self.app.s(120), y=self.app.s(y), delta=delta, state=state)
+        self.pump()
+
+    def tick(self, seconds):
+        self.clock.t += seconds
+        self.app.render()
+        self.pump()
+
+    def digits(self):
+        c = self.canvas()
+        if self.app.compact:
+            return c.itemcget(self.app.mini_main, "text") + c.itemcget(self.app.mini_suf, "text")
+        return c.itemcget(self.app.dig_main, "text") + c.itemcget(self.app.dig_suf, "text")
+
+    def text(self, item):
+        return self.app.full.itemcget(item, "text")
+
+    def visible(self, tag):
+        c = self.canvas()
+        return any(c.itemcget(i, "state") != "hidden" for i in c.find_withtag(tag))
+
+    def shot(self, name):
+        if not SHOTS:
+            return
+        from PIL import ImageGrab
+        self.root.lift()
+        for _ in range(5):
+            self.root.update()
+        self.root.after(250)
+        self.root.update()
+        r = self.root
+        r.geometry("+300+300")
+        for _ in range(5):
+            r.update()
+        box = (r.winfo_rootx(), r.winfo_rooty(), r.winfo_rootx() + r.winfo_width(),
+               r.winfo_rooty() + r.winfo_height())
+        ImageGrab.grab(box, all_screens=True).save(os.path.join(SHOTS, name + ".png"))
+
+    # -- tests
+    def test_timer_full_flow(self):
+        a = self.app
+        self.assertEqual(a.mode, "timer")
+        self.assertEqual(self.digits(), "25:00")
+        self.assertTrue(self.visible("g_chips"))
+        self.shot("01_timer_idle")
+
+        self.click("chip_5")
+        self.assertEqual(a.timer.duration, 300)
+        self.assertEqual(self.digits(), "05:00")
+
+        self.click("b_toggle")  # start
+        self.assertEqual(a.timer.state, RUNNING)
+        self.assertEqual(a.pri_icon, "pause")
+        self.assertFalse(self.visible("g_chips"))
+        self.assertIn("ends at", self.text(a.line))
+        self.tick(61)
+        self.assertEqual(self.digits(), "03:59")
+        self.assertEqual(self.text(a.sub), "focus")
+        self.shot("02_timer_running")
+
+        self.click("b_toggle")  # pause
+        self.assertEqual(a.timer.state, PAUSED)
+        self.tick(500)
+        self.assertEqual(self.digits(), "03:59")  # frozen while paused
+        self.assertIn("left", self.text(a.line))
+
+        self.click("b_third")  # +1 min
+        self.assertEqual(self.digits(), "04:59")
+        self.click("b_toggle")  # resume
+        self.assertEqual(a.timer.state, RUNNING)
+
+        self.tick(299)
+        self.assertEqual(a.timer.state, FINISHED)
+        self.assertEqual(self.text(a.sub), "time's up")
+        self.assertEqual(a.pri_icon, "check")
+        self.shot("03_timer_done")
+
+        self.click("b_reset")  # any click dismisses
+        self.assertEqual(a.timer.state, IDLE)
+        self.assertEqual(self.digits(), "05:00")  # back to the chosen duration
+
+        self.click("b_toggle")
+        self.tick(10)
+        self.click("b_reset")
+        self.assertEqual(a.timer.state, IDLE)
+        self.assertEqual(self.digits(), "05:00")
+
+    def test_finish_switches_to_timer_and_dismiss_by_click(self):
+        a = self.app
+        self.click("chip_5")
+        self.click("b_toggle")
+        self.click("tab_stopwatch")
+        self.assertEqual(a.mode, "stopwatch")
+        self.assertTrue(self.visible(a.tab_dot))  # "timer still running" dot
+        self.tick(301)
+        self.assertEqual(a.mode, "timer")
+        self.assertEqual(a.timer.state, FINISHED)
+        c = a.full
+        c.event_generate("<Motion>", x=a.s(30), y=a.s(200))
+        c.event_generate("<ButtonPress-1>", x=a.s(30), y=a.s(200))
+        c.event_generate("<ButtonRelease-1>", x=a.s(30), y=a.s(200))
+        self.pump()
+        self.assertEqual(a.timer.state, IDLE)
+
+    def test_wheel_and_keys(self):
+        a = self.app
+        self.wheel(120)
+        self.assertEqual(self.digits(), "26:00")
+        self.wheel(-120)
+        self.wheel(-120)
+        self.assertEqual(self.digits(), "24:00")
+        self.wheel(120, state=0x0004)  # ctrl = 5 min
+        self.assertEqual(self.digits(), "29:00")
+        self.key("Up")
+        self.assertEqual(self.digits(), "30:00")
+        self.key("Down")
+        self.assertEqual(self.digits(), "29:00")
+        self.key("space")
+        self.assertEqual(a.timer.state, RUNNING)
+        self.key("space")
+        self.assertEqual(a.timer.state, PAUSED)
+        self.key("r")
+        self.assertEqual(a.timer.state, IDLE)
+        self.key("t")
+        self.assertEqual(a.mode, "stopwatch")
+        self.key("space")
+        self.assertTrue(a.stopwatch.running)
+        self.tick(3)
+        self.key("l")
+        self.assertEqual(len(a.stopwatch.laps), 1)
+        self.key("c")
+        self.assertTrue(a.compact)
+        self.key("Escape")
+        self.assertFalse(a.compact)
+        self.key("p")
+        self.assertFalse(a.pinned)
+        self.assertEqual(self.root.attributes("-topmost"), 0)
+        self.key("p")
+        self.assertTrue(a.pinned)
+        # opacity: wheel over the top bar
+        self.wheel(-120, y=20)
+        self.assertAlmostEqual(float(self.root.attributes("-alpha")), 0.95, places=2)
+        self.wheel(120, y=20)
+        self.assertAlmostEqual(float(self.root.attributes("-alpha")), 1.0, places=2)
+
+    def test_type_duration(self):
+        a = self.app
+        self.click("digits")
+        self.assertIsNotNone(a.editing)
+        entry = a.editing[0]
+        self.assertEqual(entry.get(), "25:00")
+        entry.delete(0, "end")
+        entry.insert(0, "1h30m")
+        entry.event_generate("<Return>")
+        self.pump()
+        self.assertIsNone(a.editing)
+        self.assertEqual(self.digits(), "1:30:00")
+        self.shot("04_timer_long")
+
+        self.click("digits")
+        a.editing[0].delete(0, "end")
+        a.editing[0].insert(0, "nonsense")
+        a.editing[0].event_generate("<Return>")
+        self.pump()
+        self.assertEqual(self.digits(), "1:30:00")  # unchanged
+        self.assertIn("try", self.text(a.sub))  # hint shown
+
+        self.foreground()
+        self.click("digits")
+        a.editing[0].focus_force()
+        self.pump()
+        a.editing[0].insert("end", "9")
+        a.editing[0].event_generate("<Escape>")
+        self.pump()
+        self.assertIsNone(a.editing)
+        self.assertEqual(self.digits(), "1:30:00")
+
+        self.click("digits")
+        a.editing[0].delete(0, "end")
+        a.editing[0].insert(0, "45")
+        self.root.event_generate("<KeyPress-space>")  # typing must not start the timer
+        self.click("b_reset")  # clicking elsewhere commits the edit
+        self.assertEqual(a.timer.duration, 45 * 60)
+        self.assertEqual(a.timer.state, IDLE)
+
+    def test_stopwatch_flow(self):
+        a = self.app
+        self.click("tab_stopwatch")
+        self.assertEqual(a.mode, "stopwatch")
+        self.assertEqual(self.digits(), "00:00.00")
+        self.assertEqual(self.text(a.third_text), timer_app.ICON_FLAG)
+        self.assertFalse(self.visible("g_chips"))
+        self.shot("05_stopwatch_idle")
+        self.click("b_toggle")
+        self.tick(12.34)
+        self.assertEqual(self.digits(), "00:12.34")
+        self.click("b_third")
+        self.tick(5.5)
+        self.click("b_third")
+        self.tick(65.2)
+        self.assertEqual(self.digits(), "01:23.04")
+        self.assertIn("lap 2  00:05.50", self.text(a.line))
+        self.assertIn("lap 1  00:12.34", self.text(a.line))
+        self.assertEqual(self.text(a.sub), "lap 3")
+        self.shot("06_stopwatch_running")
+        self.click("b_toggle")
+        self.tick(30)
+        self.assertEqual(self.digits(), "01:23.04")
+        self.click("b_reset")
+        self.assertEqual(self.digits(), "00:00.00")
+        self.assertEqual(a.stopwatch.laps, [])
+        self.assertEqual(self.text(a.line), "")
+
+    def test_both_run_independently(self):
+        a = self.app
+        self.click("chip_15")
+        self.click("b_toggle")
+        self.click("tab_stopwatch")
+        self.click("b_toggle")
+        self.tick(60)
+        self.assertEqual(self.digits(), "01:00.00")
+        self.click("tab_timer")
+        self.assertEqual(self.digits(), "14:00")
+        self.assertTrue(self.visible(a.tab_dot))
+
+    def test_compact_mode_shows_only_time(self):
+        a = self.app
+        self.click("b_mini")
+        self.assertTrue(a.compact)
+        self.assertEqual(self.root.winfo_width(), a.s(timer_app.MINI_W))
+        self.assertEqual(self.root.winfo_height(), a.s(timer_app.MINI_H))
+        self.assertEqual(self.digits(), "25:00")
+        # nothing but the time (+ the hover-only expand icon) is on the pill
+        kinds = {a.mini.type(i) for i in a.mini.find_all() if a.mini.itemcget(i, "state") != "hidden"}
+        self.assertNotIn("oval", kinds)
+        self.assertEqual(len([i for i in a.mini.find_all() if a.mini.type(i) == "image"]), 2)  # bg + hover
+        self.key("space")
+        self.assertEqual(a.timer.state, RUNNING)
+        self.tick(90)
+        self.assertEqual(self.digits(), "23:30")
+        self.shot("07_compact_timer")
+        a.pointer_inside = False
+        self.tick(0)
+        self.assertFalse(self.visible("g_mini"))  # expand icon hides when mouse is away
+        self.shot("07b_compact_mouse_away")
+        a.pointer_inside = True
+        self.key("space")
+        self.assertEqual(a.timer.state, PAUSED)
+        self.key("t")
+        self.key("space")
+        self.tick(12.5)
+        self.assertEqual(self.digits(), "00:12.50")
+        self.shot("07c_compact_stopwatch")
+        self.click("m_expand")
+        self.assertFalse(a.compact)
+        self.assertEqual(self.root.winfo_width(), a.s(timer_app.FULL_W))
+        # double-click on the pill also expands
+        self.click("b_mini")
+        c = a.mini
+        c.event_generate("<Motion>", x=a.s(70), y=a.s(24))
+        for _ in range(2):  # two quick clicks = double-click
+            c.event_generate("<ButtonPress-1>", x=a.s(70), y=a.s(24))
+            c.event_generate("<ButtonRelease-1>", x=a.s(70), y=a.s(24))
+        self.pump()
+        self.assertFalse(a.compact)
+
+    def test_close_runs_in_background(self):
+        a = self.app
+
+        class FakeTray:
+            title, notes, stopped = "", [], False
+            def notify(self, msg, title): self.notes.append(msg)
+            def stop(self): self.stopped = True
+        a.tray = tray = FakeTray()
+        self.click("chip_5")
+        self.click("b_toggle")
+        self.click("b_close")
+        self.assertTrue(a.hidden)
+        self.assertEqual(self.root.state(), "withdrawn")
+        self.assertEqual(len(tray.notes), 1)  # one-time hint
+        self.tick(60)
+        self.assertEqual(a.timer.state, RUNNING)  # still counting in the background
+        a._update_tray_title()
+        self.assertEqual(tray.title, "Study Timer - 04:00 left\ntoday 1m")
+        a.show()
+        self.pump()
+        self.assertFalse(a.hidden)
+        self.assertEqual(self.root.state(), "normal")
+        self.click("b_close")
+        self.assertEqual(len(tray.notes), 1)  # hint not repeated
+        a._calls.put(a.toggle)  # "Pause" from the tray menu runs on the Tk thread
+        self.settle(80)
+        self.assertEqual(a.timer.state, PAUSED)
+        a._calls.put(a.toggle)
+        self.settle(80)
+        self.assertEqual(a.timer.state, RUNNING)
+        self.tick(240)  # time is up while hidden -> window comes back
+        self.assertEqual(a.timer.state, FINISHED)
+        self.assertFalse(a.hidden)
+        self.assertEqual(self.root.state(), "normal")
+        a._update_tray_title()
+        self.assertEqual(tray.title, "Study Timer - time's up\ntoday 5m")
+        a._loop_job and self.root.after_cancel(a._loop_job)
+        a._loop_job = None
+        a.quit()
+        self.assertTrue(tray.stopped)
+        self.root = tk.Tk()  # tearDown destroys this one
+        self.app._loop_job = None
+
+    def test_fast_repeated_clicks_all_count(self):
+        a = self.app
+        self.click("chip_5")
+        for _ in range(3):  # three quick clicks = 3 minutes, even though Tk sees double-clicks
+            self.click("b_third")
+        self.assertEqual(self.digits(), "08:00")
+        self.click("b_toggle")
+        self.click("b_toggle")
+        self.assertEqual(a.timer.state, PAUSED)
+
+    def test_controls_hide_when_mouse_away(self):
+        a = self.app
+        self.click("b_toggle")
+        a.pointer_inside = False
+        self.tick(1)
+        self.assertFalse(self.visible("g_ctrl"))
+        self.assertFalse(self.visible("g_top"))
+        self.assertTrue(self.visible("digits"))
+        self.shot("08_focus_mouse_away")
+        a.pointer_inside = True
+        self.tick(1)
+        self.assertTrue(self.visible("g_ctrl"))
+
+    def test_both_running_with_mouse_away(self):
+        """Regression: this combination used to crash the refresh loop."""
+        a = self.app
+        self.click("b_toggle")
+        self.click("tab_stopwatch")
+        self.click("b_toggle")
+        a.pointer_inside = False
+        self.tick(5)
+        self.tick(5)
+        self.assertFalse(self.visible(a.tab_dot))  # hidden along with the top bar
+        self.assertEqual(self.digits(), "00:10.00")
+        a.pointer_inside = True
+        self.tick(1)
+        self.assertTrue(self.visible(a.tab_dot))
+        self.click("tab_timer")
+        self.assertEqual(self.digits(), "24:49")
+
+    def test_drag_moves_window(self):
+        a = self.app
+        c = a.full
+        x0, y0 = self.root.winfo_x(), self.root.winfo_y()
+        rx, ry = c.winfo_rootx() + a.s(30), c.winfo_rooty() + a.s(200)
+        c.event_generate("<Motion>", x=a.s(30), y=a.s(200))
+        c.event_generate("<ButtonPress-1>", x=a.s(30), y=a.s(200), rootx=rx, rooty=ry)
+        c.event_generate("<Motion>", x=a.s(10), y=a.s(180), rootx=rx - 20, rooty=ry - 20, state=0x100)
+        c.event_generate("<ButtonRelease-1>", x=a.s(10), y=a.s(180), rootx=rx - 20, rooty=ry - 20)
+        self.pump()
+        self.assertEqual((self.root.winfo_x(), self.root.winfo_y()), (x0 - 20, y0 - 20))
+        self.assertEqual(a.timer.state, IDLE)  # a drag is not a click
+        with open(self.cfg) as f:
+            self.assertEqual(json.load(f)["x"], x0 - 20)
+
+    def test_settings_persist(self):
+        self.click("chip_45")
+        self.click("tab_stopwatch")
+        self.click("b_pin")
+        self.click("b_close")
+        with open(self.cfg) as f:
+            data = json.load(f)
+        self.assertEqual(data["duration"], 45 * 60)
+        self.assertEqual(data["mode"], "stopwatch")
+        self.assertFalse(data["pinned"])
+        root2 = tk.Tk()
+        app2 = timer_app.App(root2, clock=self.clock, settings_path=self.cfg, sound=False,
+                             background_sync=False)
+        root2.update()
+        root2.after_cancel(app2._loop_job)
+        self.assertEqual(app2.timer.duration, 45 * 60)
+        self.assertEqual(app2.mode, "stopwatch")
+        self.assertFalse(app2.pinned)
+        root2.destroy()
+
+    def today(self):
+        return self.text(self.app.today_item)
+
+    def test_timer_counts_toward_today(self):
+        a = self.app
+        self.assertEqual(self.today(), "today 0m")
+        self.click("chip_5")
+        self.click("b_toggle")
+        self.tick(61)
+        self.assertEqual(self.today(), "today 1m")
+        self.click("b_toggle")  # paused time does not count
+        self.tick(600)
+        self.assertEqual(self.today(), "today 1m")
+        self.click("b_toggle")
+        self.tick(119)
+        self.click("b_reset")  # stopped halfway: the 3 minutes worked still count
+        self.assertAlmostEqual(a.log.today, 180, delta=0.01)
+        self.assertEqual(self.today(), "today 3m")
+        self.click("b_toggle")
+        self.tick(400)  # full 5-minute run; time after the end is not counted
+        self.assertEqual(a.timer.state, FINISHED)
+        self.assertAlmostEqual(a.log.today, 480, delta=0.01)
+        self.click("b_reset")  # dismiss
+        self.tick(100)
+        self.assertAlmostEqual(a.log.today, 480, delta=0.01)
+        self.shot("09_today_total")
+        # saved in the database as 2 sessions: the 3-minute part run and the full 5-minute run
+        ses = a.store.sessions("2026-12-20")
+        self.assertEqual(sorted(round(x["seconds"]) for x in ses), [180, 300])
+        self.assertTrue(all(x["kind"] == "timer" and x["planned"] == 300 for x in ses))
+
+    def test_stopwatch_added_only_when_chosen(self):
+        a = self.app
+        self.click("tab_stopwatch")
+        self.assertFalse(self.visible("g_add"))
+        self.click("b_toggle")
+        self.tick(754)
+        self.assertFalse(self.visible("g_add"))  # not offered while running
+        self.assertEqual(self.today(), "today 0m")  # stopwatch never counts by itself
+        self.click("b_toggle")  # pause -> offer to add
+        self.assertTrue(self.visible("g_add"))
+        self.assertFalse(self.visible("g_line"))
+        self.assertEqual(self.text(a.add_text), "+ add 12:34 to today")
+        self.shot("10_stopwatch_add")
+        self.click("b_add")
+        self.assertEqual(self.today(), "today 12m")
+        self.assertFalse(self.visible("g_add"))  # can't add the same time twice
+        self.assertIn("added 12:34", self.text(a.sub))
+        self.click("b_toggle")
+        self.tick(180)
+        self.click("b_toggle")
+        self.assertEqual(self.text(a.add_text), "+ add 03:00 to today")  # only the new part
+        self.key("a")
+        self.assertAlmostEqual(a.log.today, 934, delta=0.01)
+        self.click("b_toggle")
+        self.tick(90)
+        self.click("b_toggle")
+        self.click("b_reset")  # reset without adding: not counted
+        self.assertAlmostEqual(a.log.today, 934, delta=0.01)
+        self.click("b_toggle")
+        self.tick(30)
+        self.click("b_toggle")
+        self.assertEqual(self.text(a.add_text), "+ add 00:30 to today")
+
+    def test_today_total_persists_and_rolls_over(self):
+        a = self.app
+        self.click("b_toggle")
+        self.tick(600)
+        self.click("b_close")  # no tray in tests -> quits and saves
+        check = db.Store(os.path.join(self.tmp, db.DB_NAME))
+        self.assertAlmostEqual(check.day_totals()["2026-12-20"], 600, delta=0.01)
+        check.close()
+        root2 = tk.Tk()
+        app2 = timer_app.App(root2, clock=self.clock, settings_path=self.cfg, sound=False,
+                             today=lambda: self.day[0], background_sync=False)
+        root2.after_cancel(app2._loop_job)
+        root2.update()
+        self.assertEqual(app2.full.itemcget(app2.today_item, "text"), "today 10m")
+        self.day[0] = "2026-12-21"  # next day starts from zero
+        app2.render()
+        self.assertEqual(app2.full.itemcget(app2.today_item, "text"), "today 0m")
+        root2.destroy()
+
+    def test_stopwatch_add_is_saved_as_session(self):
+        a = self.app
+        self.click("tab_stopwatch")
+        self.click("b_toggle")
+        self.tick(125)
+        self.click("b_toggle")
+        self.click("b_add")
+        ses = a.store.sessions()
+        self.assertEqual(len(ses), 1)
+        self.assertEqual(ses[0]["kind"], "stopwatch")
+        self.assertAlmostEqual(ses[0]["seconds"], 125, delta=0.01)
+        self.assertIsNone(ses[0]["planned"])
+
+    def test_long_run_saved_while_running(self):
+        """A crash mid-session loses at most ~30 s: the run is written while it runs."""
+        a = self.app
+        self.click("b_toggle")
+        for _ in range(10):
+            self.tick(20)
+        ses = a.store.sessions()
+        self.assertEqual(len(ses), 1)
+        self.assertGreaterEqual(ses[0]["seconds"], 160)
+
+    def test_timer_run_across_midnight_is_split(self):
+        a = self.app
+        self.click("b_toggle")
+        self.tick(300)
+        self.day[0] = "2026-12-21"
+        self.tick(120)
+        self.click("b_reset")
+        totals = a.store.day_totals()
+        self.assertAlmostEqual(totals["2026-12-20"], 300, delta=0.01)
+        self.assertAlmostEqual(totals["2026-12-21"], 120, delta=0.01)
+        self.assertEqual(self.today(), "today 2m")
+
+    def test_old_history_json_is_imported_once(self):
+        tmp = tempfile.mkdtemp()
+        with open(os.path.join(tmp, "history.json"), "w") as f:
+            json.dump({"2026-12-19": 3000, "2026-12-20": 600}, f)
+        root2 = tk.Tk()
+        app2 = timer_app.App(root2, clock=self.clock, settings_path=os.path.join(tmp, "settings.json"),
+                             sound=False, today=lambda: self.day[0], background_sync=False)
+        root2.after_cancel(app2._loop_job)
+        root2.update()
+        self.assertAlmostEqual(app2.log.today, 600, delta=0.01)
+        self.assertEqual(app2.store.day_totals(), {"2026-12-19": 3000, "2026-12-20": 600})
+        self.assertFalse(os.path.exists(os.path.join(tmp, "history.json")))
+        self.assertTrue(os.path.exists(os.path.join(tmp, "history.json.imported")))
+        app2.store.close()
+        root2.destroy()
+
+    def test_backup_folder_and_cloud_icon(self):
+        a = self.app
+        drive = os.path.join(self.tmp, "My Drive")
+        os.makedirs(drive)
+        self.assertEqual(a.full.itemcget(a.cloud_text, "fill"), timer_app.FAINT)  # off
+        self.click("chip_5")
+        self.click("b_toggle")
+        self.tick(301)  # finished -> session saved
+        self.click("b_reset")
+        a.set_backup_dir(drive)
+        self.pump()
+        self.assertTrue(a.sync_status["ok"], a.sync_status)
+        backup = db.backup_file(drive)
+        self.assertTrue(os.path.exists(backup))
+        b = db.Store(backup)
+        self.assertEqual(b.day_totals(), {"2026-12-20": 300})
+        b.close()
+        a.render()
+        self.assertEqual(a.full.itemcget(a.cloud_text, "fill"), timer_app.ACCENT["timer"])  # ok
+        self.shot("11_backup_on")
+        with open(self.cfg) as f:
+            self.assertEqual(json.load(f)["backup_dir"], os.path.normpath(drive))
+        # the backup drifts (e.g. edited elsewhere): the next sync makes it match the main copy
+        con = db.sqlite3.connect(backup)
+        con.execute("UPDATE sessions SET seconds = 1")
+        con.execute("INSERT INTO sessions VALUES ('x', 'timer', '2026-01-01', 'a', 'b', 5, NULL)")
+        con.commit()
+        con.close()
+        self.click("tab_stopwatch")
+        self.click("b_toggle")
+        self.tick(60)
+        self.click("b_toggle")
+        self.click("b_add")  # adding forces a sync
+        b = db.Store(backup)
+        self.assertEqual(b.day_totals(), {"2026-12-20": 360})
+        b.close()
+        # backup folder disappears (e.g. Drive not mounted): peach icon, app keeps working
+        a.backup_dir = os.path.join(self.tmp, "gone")
+        a._request_sync(force=True)
+        a.render()
+        self.assertFalse(a.sync_status["ok"])
+        self.assertEqual(a.full.itemcget(a.cloud_text, "fill"), timer_app.DONE)
+        self.assertIn("failed", a.backup_status_text())
+        a.set_backup_dir(None)
+        a.render()
+        self.assertEqual(a.full.itemcget(a.cloud_text, "fill"), timer_app.FAINT)
+        self.assertEqual(a.backup_status_text(), "Backup is off")
+
+    def test_cloud_menu(self):
+        a = self.app
+        popups = []
+        orig = tk.Menu.tk_popup
+        tk.Menu.tk_popup = lambda m, x, y, entry="": popups.append(m)  # the real one waits for a click
+        try:
+            self.click("b_cloud")
+            self.assertEqual(len(popups), 1)
+            m = a.backup_menu
+            labels = [m.entrycget(i, "label") for i in range(m.index("end") + 1) if m.type(i) == "command"]
+            self.assertEqual(labels, ["Backup is off", "Choose backup folder...", "Open data folder"])
+            drive = os.path.join(self.tmp, "Drive")
+            os.makedirs(drive)
+            a.set_backup_dir(drive)
+            self.click("b_cloud")
+            m = a.backup_menu
+            labels = [m.entrycget(i, "label") for i in range(m.index("end") + 1) if m.type(i) == "command"]
+            self.assertEqual(labels[0], "Backup folder:  " + os.path.normpath(drive))
+            self.assertTrue(labels[1].startswith("Last backup"))
+            self.assertEqual(labels[2:], ["Change backup folder...", "Back up now", "Turn off backup",
+                                          "Open data folder"])
+            idx = next(i for i in range(m.index("end") + 1)
+                       if m.type(i) == "command" and m.entrycget(i, "label") == "Turn off backup")
+            m.invoke(idx)
+            self.assertIsNone(a.backup_dir)
+        finally:
+            tk.Menu.tk_popup = orig
+
+    def test_fresh_install_restores_from_backup(self):
+        drive = os.path.join(self.tmp, "Drive")
+        os.makedirs(drive)
+        self.app.set_backup_dir(drive)
+        self.click("b_toggle")
+        self.tick(900)
+        self.click("b_reset")
+        self.app._request_sync(force=True)
+        self.app.quit()
+        # new PC: empty data folder, user points the app at the same Drive folder
+        tmp2 = tempfile.mkdtemp()
+        root2 = tk.Tk()
+        app2 = timer_app.App(root2, clock=self.clock, settings_path=os.path.join(tmp2, "settings.json"),
+                             sound=False, today=lambda: self.day[0], background_sync=False)
+        root2.after_cancel(app2._loop_job)
+        self.assertEqual(app2.log.today, 0)
+        app2.set_backup_dir(drive)
+        self.assertEqual(app2.sync_status["mode"], "restored")
+        self.assertAlmostEqual(app2.log.today, 900, delta=0.01)
+        app2.render()
+        self.assertEqual(app2.full.itemcget(app2.today_item, "text"), "today 15m")
+        app2.store.close()
+        root2.destroy()
+        self.root = tk.Tk()
+        self.app._loop_job = None
+
+    def test_chime_file(self):
+        path = os.path.join(self.tmp, "c.wav")
+        timer_app.make_chime(path)
+        import wave
+        with wave.open(path) as w:
+            self.assertEqual(w.getframerate(), 44100)
+            self.assertGreater(w.getnframes(), 44100)
+
+
+if __name__ == "__main__":
+    unittest.main()
