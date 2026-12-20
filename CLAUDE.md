@@ -12,11 +12,13 @@ Git repo: https://github.com/talhamahamud/studytimer (branch `main`, MIT license
 | File | What it is |
 |---|---|
 | `engine.py` | Timing logic only, no UI: `Countdown`, `Stopwatch`, `DailyLog`, formatting and `parse_duration`. Takes an injectable `clock`, so it can be tested without waiting in real time. |
+| `tracker.py` | Study-tracker maths, no UI: colour `level()`, the month-grouped `layout()`, streaks and `summary()`. |
 | `db.py` | SQLite database (`Store`) and the backup mirror (`sync_backup`). No UI. |
 | `timer_app.py` | The whole UI: the `App` class, Pillow image renderers, tray, single-instance logic and `main()`. |
 | `Study Timer.pyw` | Launcher used for running without a console and as the PyInstaller entry point. |
 | `icon.ico` | App icon (a mint ring on dark), made by `img_app_icon()`. |
 | `tests/test_engine.py` | Unit tests for `engine.py`. |
+| `tests/test_tracker.py` | Tests for `tracker.py` (levels, layout, ranges, streaks). |
 | `tests/test_db.py` | Database and backup-sync tests (drift, damaged backup, restore onto an empty main copy, missing folder). |
 | `tests/test_ui.py` | Drives the real Tk window: simulated clicks and keys, a fake clock, and optional screenshots. |
 | `requirements.txt` | `Pillow`, `pystray` (`pyinstaller` is needed only to build). |
@@ -32,17 +34,17 @@ Git repo: https://github.com/talhamahamud/studytimer (branch `main`, MIT license
   - **+1** adds a minute in any state.
   - **Reset** returns to the time the user chose (`Countdown.base`), not to the time extended by +1.
 - **Timer finished:**
-  - A peach ring and "time's up" appear.
+  - A soft amber ring and "TIME'S UP" appear.
   - A soft 3-note chime plays 3 times. It is generated as a WAV and played with `winsound`.
   - The window comes back and comes to the front, even if it was hidden in the tray.
   - Clicking anywhere dismisses it.
 - **Stopwatch:** start/pause, laps (the last 2 are shown), reset. It shows centiseconds while under 1 h.
-- **Worked-today total** ("today 1h 25m", small and faint inside the ring above the time, on both tabs; also in the tray tooltip):
+- **Worked-today total** ("today 1h 25m", small and faint inside the ring below the time, on both tabs; also in the tray tooltip):
   - **Timer time counts automatically**, but only time it actually ran. `App._credit_timer()` adds the growth of `Countdown.elapsed` (`duration - remaining`) every frame.
     - Pauses don't count. A run stopped halfway by Reset still counts what was worked (`reset()` credits before resetting).
     - It can never count more than the timer's length, even if the PC slept.
   - **Stopwatch time is added only when the user chooses** (they asked for it to be optional).
-    - When the stopwatch is paused with time not yet added, a lavender pill "+ add 12:34 to today" (`b_add`, group `g_add`) replaces the laps line. The `A` key does the same.
+    - When the stopwatch is paused with time not yet added, a soft sky-blue pill "+ add 12:34 to today" (`b_add`, group `g_add`) replaces the laps line. The `A` key does the same.
     - `self.sw_added` remembers how much was already added, so the same time can't be added twice, and the next pause offers only the new part. Stopwatch Reset clears it; time that was never added is simply not counted.
   - Totals come from the **database** (see below). A new day starts at 0 and old days are kept. Tests inject `today=` to fake the date.
 - **Database (`db.py`)**, kept so the user can reuse their study data later:
@@ -64,15 +66,27 @@ Git repo: https://github.com/talhamahamud/studytimer (branch `main`, MIT license
   - When it syncs: at startup, when a timer run ends, when stopwatch time is added, on choose/"Back up now", on hide, at most every 5 min while running, and synchronously on quit.
     - It runs on a background thread (`_sync_worker`, woken by `_sync_wanted`).
     - Results come back through `self._calls`, and `_sync_lock` stops two syncs from running at once.
-  - Cloud icon colour: FAINT = off, MUTED = pending, accent = backed up, peach (`DONE`) = last backup failed.
+  - Cloud icon colour: FAINT = off, MUTED = pending, accent = backed up, amber (`DONE`) = last backup failed.
   - Clicking it opens a `tk.Menu` with: folder (label), status (label), Choose/Change backup folder... (`filedialog.askdirectory`, which starts in the detected Google Drive), Back up now, Turn off backup, Open data folder.
+- **Study tracker** (the user asked for one "like LeetCode", from a screenshot of LeetCode's submissions heatmap):
+  - It is a separate floating window (`TrackerWindow`, title "Study tracker"), opened by **clicking "today …"** in the main window, the **S** key, or the tray menu.
+    - S or Esc closes it. Its own window binds those keys too, because it takes the keyboard focus.
+    - It opens next to the main window, left of it if there is room.
+  - One square per day. Weeks are columns with Sunday at the top, and a new column starts at each month, so months are visually separated. This is LeetCode's layout.
+  - Views: "Past year" (from this month last year up to today, 13 months) or one calendar year (from a menu of years that have data). Future days are drawn dim.
+  - **Colour levels (the user's spec): 8 hours split into 4 quarters of 2 h each, and 8 h or more is the max colour.**
+    - 0 = none (or under 1 min), 1 = <2h, 2 = 2–4h, 3 = 4–6h, 4 = 6–8h, 5 = 8h+.
+    - The colours are `LEVEL_COLORS`, mint shades from deep to near-white.
+  - Header: total hours in the range. Stats: active days, max streak, current streak (it counts from yesterday if today is still empty), best day, average per active day.
+  - Hovering shows "7h studied · Thu, Dec 17, 2026", and the legend squares show their range.
+  - Data comes from `app.log.days` (loaded from the database and live). It redraws every 30 s while open.
 - **Focus mode:** while something is running, the top bar and buttons hide when the mouse leaves the window. Only the ring and time stay visible.
 - **Compact mode** (the `C` key or the top-bar button):
   - A 140×48 pill showing **only the time**. The user explicitly asked for no ring there.
   - A tiny expand icon appears only on hover. Double-clicking the pill also expands it.
 - **Closing (× or Alt+F4) hides to the system tray.** The app keeps running.
   - Tray left-click: show or hide the window.
-  - The tray menu has Show/Hide, Start/Pause, Reset and Quit.
+  - The tray menu has Show/Hide, Start/Pause, Reset, Study tracker and Quit.
   - The tray tooltip shows the remaining time.
   - A one-time notification is shown the first time the app is closed.
   - The real ways to exit are Quit in the tray menu or **Ctrl+Q**.
@@ -81,20 +95,35 @@ Git repo: https://github.com/talhamahamud/studytimer (branch `main`, MIT license
   - Borderless (`overrideredirect`) with Windows 11 rounded corners and a border colour set through DWM.
   - It still gets a taskbar button through `WS_EX_APPWINDOW`.
   - It can be dragged from anywhere. Pin toggles always-on-top. Wheel over the top bar changes opacity (35–100%).
-- **Keys:** Space start/pause · R reset · L lap / +1 min · A add stopwatch time to today · T or Tab switch tab · C compact · P pin · ↑/↓ ±1 min · Enter edit time · Esc dismiss/exit compact · Ctrl+Q quit.
+- **Keys:** Space start/pause · R reset · L lap / +1 min · A add stopwatch time to today · S study tracker · T or Tab switch tab · C compact · P pin · ↑/↓ ±1 min · Enter edit time · Esc dismiss/exit compact · Ctrl+Q quit.
 - **Settings** are saved in `%APPDATA%\StudyTimer\settings.json`:
   - Keys: `x, y, mode, duration, pinned, opacity, tray_hint_shown, backup_dir`.
   - `studytimer.db`, `chime.wav` and `icon.ico` are in the same folder.
 
-## Design / theme
+## Design / theme: "Refined dark night"
 
-The user asked for a UI that is "very rich and simple" with a soothing colour combination. Keep that feel.
+The user disliked the first design (dark indigo with mint/lavender), mainly its **colours**. They picked "Refined dark night" from four options, so keep this look.
 
-- Dark indigo gradient background (`BG_TOP #1d1e30` → `BG_BOT #141523`) with a soft glow in the accent colour behind the ring.
-- Accents: Timer mint `#7fd8c3`, Stopwatch lavender `#b8a9f7`, finished peach `#f5b79e`. All colours are constants at the top of `timer_app.py`.
-- Fonts: Segoe UI Variable Display Light for digits, Segoe UI Variable Text for labels, Segoe Fluent Icons for small icons.
+- **Background:** deep blue-black gradient (`BG_TOP #10131f` → `BG_BOT #090b14`) with a very soft bloom (`GLOW`) behind the ring.
+- **Colours (changed twice, follow the latest):**
+  - The first design used indigo with mint/lavender, and the user disliked its colours. Next came "Refined dark night" with multi-colour gradient rings (teal→violet etc.), and they **disliked the gradient combination** too.
+  - They asked for **mint** for the timer, the ring and the other accents, with a stopwatch colour that goes with it.
+  - Now: Timer `MINT #6ee7b7`, Stopwatch `SKY #7dd3fc` (soft sky blue), Time's up `AMBER #fcc07a`.
+  - `GRAD` still has (start, end) pairs, but **both ends are the same colour on purpose: keep the rings and play button solid, with no multi-colour gradients.**
+- **Ring:** a thin solid ring (`RING_D 146`, `RING_W 5`) with a soft glow.
+  - `img_conic` still paints it, going start → end → start, so if a gradient is ever wanted again, a full ring has no seam at 12 o'clock.
+- **Few boxes:**
+  - Tabs are plain text, with a small bar in the mode colour under the active one (`im_knob`, animated).
+  - Preset chips are plain numbers. A soft pill appears only on hover or for the chosen one.
+  - Reset, +1 and lap are bare icons with a faint circle on hover. Only the play button is filled, in the mode colour.
+- **Text:** a letter-spaced uppercase status label above the digits (`spaced()`: READY / FOCUS / PAUSED / TIME'S UP / LAP 3). Large thin digits (48 px and auto-shrinking). "today 1h 05m" below the digits.
+  - Messages (flash, editing hint) appear in the info line under the ring, not inside it.
+- **Colours:** `ACCENT` (text accents), `DONE` (time-up text), `TEXT/MUTED/FAINT`. All are constants at the top of `timer_app.py`.
+- **Fonts:** Segoe UI Variable Display Light for the main window's digits. The **compact pill uses Semibold** (`Segoe UI Variable Display Semib`, the family name Windows reports), because the user found the light digits too thin there. Labels use Segoe UI Variable Text for labels, Segoe Fluent Icons for small icons.
 - Play/pause/check are **drawn with Pillow** (`draw_glyph`), not font glyphs, because the font glyphs looked thin.
+- The app icon (`img_app_icon` → `icon.ico`) uses the same mint ring. Regenerate `icon.ico` if the palette changes.
 - Full window: 240×304 logical px. All sizes go through `self.s()` for DPI scaling. The process is DPI-aware.
+- **Performance:** the ring is redrawn every frame while running. `img_ring` draws at 2× with `reduce()` and caches the track, which takes about 4 ms per frame. The first version took 27 ms. Measure if you change it, and keep it well under the 33 ms frame budget.
 
 ## Architecture notes (read before changing the UI)
 
@@ -132,7 +161,7 @@ The user asked for a UI that is "very rich and simple" with a soothing colour co
 Always run the tests after a change. The user asked for every function to be double-checked.
 
 ```powershell
-python -m unittest tests.test_engine tests.test_db tests.test_ui   # 45 tests, ~15 s, opens real windows
+python -m unittest tests.test_engine tests.test_db tests.test_tracker tests.test_ui   # 56 tests, ~20 s, opens real windows
 $env:SHOTS="C:\some\folder"; python -m unittest tests.test_ui   # also saves PNG screenshots of each state
 ```
 
@@ -159,13 +188,14 @@ Remove-Item -Recurse -Force "$dest\_internal"
 Copy-Item -Recurse -Force "build\dist\Study Timer\*" $dest
 ```
 
-- **Before installing, check whether the installed copy is running, and ask the user before force-closing it.** Force-closing loses a running timer or stopwatch.
+- **Before installing, check whether the installed copy is running, and ask the user before force-closing it.** Force-closing loses a running timer or stopwatch. A copy you started yourself for a smoke test can be quit gracefully: bring it to the front and send Ctrl+Q, which saves first.
 - Installed exe: `%LOCALAPPDATA%\Programs\Study Timer\Study Timer.exe`.
 - Shortcuts: Start Menu `Study Timer.lnk` and Desktop `Study Timer.lnk`. They were created with `WScript.Shell`, and the icon comes from the exe.
 - `--onedir` is used so it starts fast. `--hidden-import pystray._win32` is required because pystray picks its backend dynamically.
 - After installing, smoke-test the exe:
   - It launches and its window title is `Study Timer`.
   - A second launch exits with code 0, and only one copy is left running.
+  - Pressing S opens the "Study tracker" window, and pressing S again closes it. Find windows by title (`FindWindowW`); the tracker has its own title.
   - Posting `WM_CLOSE` to its window keeps the process alive with the window hidden.
   - Launching again shows the window.
 

@@ -13,6 +13,7 @@ Keys
 """
 import ctypes
 import datetime
+from datetime import date as dt_date
 import queue
 import threading
 import json
@@ -29,6 +30,7 @@ import wave
 from PIL import Image, ImageDraw, ImageFilter, ImageTk
 
 import db
+import tracker as tr
 
 from engine import (FINISHED, IDLE, PAUSED, RUNNING, Countdown, DailyLog, Stopwatch,
                     fmt_countdown, fmt_stopwatch, fmt_total, parse_duration, split_stopwatch)
@@ -37,22 +39,34 @@ APP_NAME = "Study Timer"
 IS_WIN = sys.platform == "win32"
 
 # ----------------------------------------------------------------------------- theme
-BG_TOP = "#1d1e30"
-BG_BOT = "#141523"
-SURFACE = "#25263b"
-SURFACE_HI = "#30314c"
-TRACK = "#2a2b43"
-TEXT = "#eceaf6"
-MUTED = "#8d8ca9"
-FAINT = "#5f5e7b"
-BORDER = "#34354f"
-ACCENT = {"timer": "#7fd8c3", "stopwatch": "#b8a9f7"}  # soft mint / soft lavender
-DONE = "#f5b79e"                                         # soft peach when time is up
-ON_ACCENT = "#14151f"
+# "Refined dark night": deep blue-black, thin gradient ring, few boxes
+BG_TOP = "#10131f"
+BG_BOT = "#090b14"
+SURFACE = "#161a2a"      # hover backgrounds
+SURFACE_HI = "#1e2336"
+TRACK = "#1a1e30"
+TEXT = "#eef0f8"
+MUTED = "#7d8299"
+FAINT = "#4a4f66"
+BORDER = "#1d2133"
+MINT = "#6ee7b7"          # the timer colour (the user asked for mint)
+SKY = "#7dd3fc"           # the stopwatch colour: a soft sky blue that sits next to mint
+AMBER = "#fcc07a"         # time is up: one warm colour so it stands out
+# ring + play button colours as (start, end); kept solid on purpose: the user disliked
+# multi-colour gradients
+GRAD = {
+    "timer": (MINT, MINT),
+    "stopwatch": (SKY, SKY),
+    "done": (AMBER, AMBER),
+}
+ACCENT = {"timer": MINT, "stopwatch": SKY}  # text accents
+DONE = AMBER                                # text when time is up
+ON_ACCENT = "#0b0d16"
+GLOW = {"timer": "#2fbf8f", "stopwatch": "#3aa7e0"}  # soft bloom behind the ring
 
 FULL_W, FULL_H = 240, 304
 MINI_W, MINI_H = 140, 48
-RING_D, RING_W = 140, 7
+RING_D, RING_W = 146, 5
 CX, CY = FULL_W // 2, 140
 SEG_X, SEG_W = 10, 130  # Timer | Stopwatch tabs
 PRESETS = [5, 15, 25, 45, 60]
@@ -72,6 +86,26 @@ def mix(a, b, t):
     """Blend colour a toward b by t (0..1)."""
     ra, rb = rgb(a), rgb(b)
     return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(ra, rb))
+
+
+def spaced(text):
+    """Letter-spaced small caps for status labels: 'time's up' -> 'T I M E ' S   U P'."""
+    return "   ".join(" ".join(w) for w in text.upper().split())
+
+
+def round_corners(hwnd):
+    """Windows 11 rounded corners + subtle border for a borderless window."""
+    if not IS_WIN:
+        return
+    try:
+        dwm = ctypes.windll.dwmapi
+        pref = ctypes.c_int(2)  # DWMWCP_ROUND
+        dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), 4)
+        r, g, b = rgb(BORDER)
+        col = ctypes.c_int(r | (g << 8) | (b << 16))
+        dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(col), 4)
+    except Exception:
+        pass
 
 
 def settings_dir():
@@ -120,14 +154,64 @@ def draw_glyph(d, kind, size, color, scale=1.0):
             d.ellipse((x - w / 2, y - w / 2, x + w / 2, y + w / 2), fill=col)
 
 
-def img_button(d, fill, kind, color):
+def mix_rgb(a, b, t):
+    return tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+
+_conic_cache = {}
+
+
+def img_conic(S, c0, c1):
+    """Square image whose colour goes c0 -> c1 -> c0 clockwise from 12 o'clock (cached).
+    Going there and back means a full ring has no seam at the top."""
+    key = (S, c0, c1)
+    if key not in _conic_cache:
+        im = Image.new("RGB", (S, S))
+        d = ImageDraw.Draw(im)
+        a, b = rgb(c0), rgb(c1)
+        for i in range(360):
+            d.pieslice((-S // 2, -S // 2, S + S // 2, S + S // 2), -90 + i, -90 + i + 1.6,
+                       fill=mix_rgb(a, b, _ease(1 - abs(i / 180 - 1))))
+        _conic_cache[key] = im
+    return _conic_cache[key]
+
+
+def _ease(t):
+    return t * t * (3 - 2 * t)  # smoothstep
+
+
+def img_linear(S, c0, c1):
+    """Diagonal gradient, top-left c0 -> bottom-right c1."""
+    v = Image.linear_gradient("L")
+    g = Image.blend(v, v.rotate(90), 0.5).resize((S, S))
+    return Image.composite(Image.new("RGB", (S, S), rgb(c1)), Image.new("RGB", (S, S), rgb(c0)), g)
+
+
+def img_button(d, fill, kind, color, lighten=0.0):
+    """Round button. fill: a colour, a (start, end) gradient, or None (icon only)."""
     D = d * SS
     im = Image.new("RGBA", (D, D), (0, 0, 0, 0))
-    dr = ImageDraw.Draw(im)
     if fill:
-        dr.ellipse((0, 0, D - 1, D - 1), fill=rgb(fill) + (255,))
-    draw_glyph(dr, kind, D, color)
+        mask = Image.new("L", (D, D), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, D - 1, D - 1), fill=255)
+        c0, c1 = fill if isinstance(fill, tuple) else (fill, fill)
+        if lighten:
+            c0, c1 = mix(c0, "#ffffff", lighten), mix(c1, "#ffffff", lighten)
+        im.paste(img_linear(D, c0, c1), mask=mask)
+    draw_glyph(ImageDraw.Draw(im), kind, D, color)
     return im.resize((d, d), Image.LANCZOS)
+
+
+def img_bar(w, h, grad):
+    """Small rounded gradient bar (the active-tab underline)."""
+    W, H = w * SS, h * SS
+    mask = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, W - 1, H - 1), radius=H // 2, fill=255)
+    g = Image.linear_gradient("L").rotate(90).resize((W, H))
+    col = Image.composite(Image.new("RGB", (W, H), rgb(grad[0])), Image.new("RGB", (W, H), rgb(grad[1])), g)
+    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    im.paste(col, mask=mask)
+    return im.resize((w, h), Image.LANCZOS)
 
 
 def img_background(w, h, accent, glow_xy, glow_r, strength=0.13):
@@ -145,36 +229,45 @@ def ring_pad(width):
     return width * 2
 
 
-def img_ring(d, width, progress, color, glow=0.55):
-    """Progress ring with round caps and a soft glow. Image is d + 2*pad square."""
+_track_cache = {}
+
+
+def img_ring(d, width, progress, grad, glow=0.55):
+    """Thin progress ring painted with a gradient along its length, round caps and a soft
+    glow. grad = (start colour, end colour). Image is d + 2*pad square.
+    Drawn at 2x and box-reduced (fast enough to redraw every frame); the track is cached."""
+    RS = 2
     pad = ring_pad(width)
     size = d + 2 * pad
-    S, wpx = size * SS, width * SS
-    box = (pad * SS, pad * SS, S - pad * SS - 1, S - pad * SS - 1)
-    track = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    ImageDraw.Draw(track).ellipse(box, outline=rgb(TRACK) + (255,), width=wpx)
-    out = track.resize((size, size), Image.LANCZOS)
+    S, wpx = size * RS, width * RS
+    box = (pad * RS, pad * RS, S - pad * RS - 1, S - pad * RS - 1)
+    key = (d, width)
+    if key not in _track_cache:
+        track = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+        ImageDraw.Draw(track).ellipse(box, outline=rgb(TRACK) + (255,), width=wpx)
+        _track_cache[key] = track.reduce(RS)
+    out = _track_cache[key].copy()
     if progress <= 0.0005:
         return out
-    arc = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    da = ImageDraw.Draw(arc)
-    col = rgb(color) + (255,)
+    mask = Image.new("L", (S, S), 0)
+    da = ImageDraw.Draw(mask)
     if progress >= 0.9995:
-        da.ellipse(box, outline=col, width=wpx)
+        da.ellipse(box, outline=255, width=wpx)
     else:
         start, end = -90.0, -90.0 + 360.0 * progress
-        da.arc(box, start, end, fill=col, width=wpx)
+        da.arc(box, start, end, fill=255, width=wpx)
         rc = (box[2] - box[0]) / 2 - wpx / 2 + 0.5
         c = S / 2
         for ang in (start, end):
             a = math.radians(ang)
             px, py = c + rc * math.cos(a), c + rc * math.sin(a)
-            da.ellipse((px - wpx / 2, py - wpx / 2, px + wpx / 2, py + wpx / 2), fill=col)
-    arc = arc.resize((size, size), Image.LANCZOS)
+            da.ellipse((px - wpx / 2, py - wpx / 2, px + wpx / 2, py + wpx / 2), fill=255)
+    mask = mask.reduce(RS)
+    arc = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    arc.paste(img_conic(size, *grad), mask=mask)
     if glow > 0:
         g = arc.filter(ImageFilter.GaussianBlur(width * 1.1))
-        a = g.getchannel("A").point(lambda v: int(v * glow))
-        g.putalpha(a)
+        g.putalpha(g.getchannel("A").point(lambda v: int(v * glow)))
         out = Image.alpha_composite(out, g)
     return Image.alpha_composite(out, arc)
 
@@ -184,10 +277,12 @@ def img_app_icon(size=256):
     im = Image.new("RGBA", (S, S), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
     d.rounded_rectangle((0, 0, S - 1, S - 1), radius=S // 4, fill=rgb(BG_TOP) + (255,))
-    w = S // 11
-    box = (S * 0.2, S * 0.2, S * 0.8, S * 0.8)
-    d.ellipse(box, outline=rgb(TRACK) + (255,), width=w)
-    d.arc(box, -90, 180, fill=rgb(ACCENT["timer"]) + (255,), width=w)
+    w = S // 12
+    box = (int(S * 0.2), int(S * 0.2), int(S * 0.8), int(S * 0.8))
+    d.ellipse(box, outline=rgb("#262b42") + (255,), width=w)
+    mask = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(mask).arc(box, -90, 180, fill=255, width=w)
+    im.paste(img_conic(S, *GRAD["timer"]), mask=mask)
     return im.resize((size, size), Image.LANCZOS)
 
 
@@ -222,6 +317,7 @@ class App:
         self._calls = queue.Queue()   # actions from the tray thread, run on the Tk thread
         self._show_event = show_event  # set by a second launch: "bring the window back"
         self.tray = None
+        self.tracker = None  # the study tracker window, while it is open
         self._tray_title = None
         self.clock = clock
         self.settings_path = settings_path or os.path.join(settings_dir(), "settings.json")
@@ -297,12 +393,15 @@ class App:
         self.f_small = pick("Segoe UI Variable Text", "Segoe UI")
         self.f_icon = pick("Segoe Fluent Icons", "Segoe MDL2 Assets", "Segoe UI Symbol")
         F = lambda fam, px: tkfont.Font(self.root, family=fam, size=-self.s(px))
-        self.digit_sizes = [(F(self.f_digit, px), F(self.f_digit, px * 0.5)) for px in (42, 38, 34, 30, 26)]
-        self.mini_digit = (F(self.f_digit, 28), F(self.f_digit, 15))
+        self.digit_sizes = [(F(self.f_digit, px), F(self.f_digit, px * 0.45)) for px in (48, 44, 40, 36, 32, 28)]
+        # compact pill: semibold digits (the light ones were too thin to read at a glance)
+        f_mini = pick("Segoe UI Variable Display Semib", "Segoe UI Semibold", "Segoe UI")
+        self.mini_digit = (F(f_mini, 28), F(f_mini, 15))
         self.font_icon_xs = F(self.f_icon, 8)
         self.font_tab = F(self.f_text, 11)
         self.font_chip = F(self.f_text, 11)
         self.font_sub = F(self.f_small, 10.5)
+        self.font_status = F(self.f_text, 8.5)
         self.font_line = F(self.f_small, 10.5)
         self.font_icon_s = F(self.f_icon, 11)
         self.font_icon_m = F(self.f_icon, 13)
@@ -339,12 +438,7 @@ class App:
             return
         try:
             hwnd = self._hwnd()
-            dwm = ctypes.windll.dwmapi
-            pref = ctypes.c_int(2)  # DWMWCP_ROUND
-            dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), 4)
-            r, g, b = rgb(BORDER)
-            col = ctypes.c_int(r | (g << 8) | (b << 16))
-            dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(col), 4)
+            round_corners(hwnd)
             u = ctypes.windll.user32
             GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW = -20, 0x40000, 0x80
             style = u.GetWindowLongW(hwnd, GWL_EXSTYLE)
@@ -360,31 +454,30 @@ class App:
         s = self.s
         P = lambda im: ImageTk.PhotoImage(im, master=self.root)
         W, H = s(FULL_W), s(FULL_H)
-        self.bg_full = {m: P(img_background(W, H, ACCENT[m], (s(CX), s(CY)), s(95))) for m in ACCENT}
-        self.bg_mini = {m: P(img_background(s(MINI_W), s(MINI_H), ACCENT[m], (s(MINI_W / 2), s(MINI_H / 2)),
-                                            s(44), 0.10))
+        self.bg_full = {m: P(img_background(W, H, GLOW[m], (s(CX), s(CY)), s(100), 0.11)) for m in ACCENT}
+        self.bg_mini = {m: P(img_background(s(MINI_W), s(MINI_H), GLOW[m], (s(MINI_W / 2), s(MINI_H / 2)),
+                                            s(46), 0.08))
                         for m in ACCENT}
-        self.bg_sample = {m: "#%02x%02x%02x" % img_background(W, H, ACCENT[m], (s(CX), s(CY)), s(95))
+        self.bg_sample = {m: "#%02x%02x%02x" % img_background(W, H, GLOW[m], (s(CX), s(CY)), s(100), 0.11)
                           .getpixel((s(CX), s(CY))) for m in ACCENT}
-        self.im_seg = P(img_pill(s(SEG_W), s(26), SURFACE))
-        self.im_knob = P(img_pill(s(SEG_W / 2 - 4), s(22), SURFACE_HI))
+        self.im_knob = {m: P(img_bar(s(18), s(3), GRAD[m])) for m in ACCENT}
         self.im_tab_hit = P(Image.new("RGBA", (s(SEG_W / 2), s(26)), (0, 0, 0, 0)))
         self.im_icon_n = P(Image.new("RGBA", (s(22), s(22)), (0, 0, 0, 0)))
         self.im_icon_h = P(img_circle(s(22), SURFACE_HI))
-        self.im_chip_n = P(img_pill(s(36), s(22), SURFACE))
-        sw_acc = ACCENT["stopwatch"]
-        self.im_add_n = P(img_pill(s(168), s(24), mix(SURFACE, sw_acc, 0.16), outline=mix(SURFACE, sw_acc, 0.45)))
-        self.im_add_h = P(img_pill(s(168), s(24), mix(SURFACE, sw_acc, 0.30), outline=mix(SURFACE, sw_acc, 0.65)))
-        self.im_chip_h = P(img_pill(s(36), s(22), SURFACE_HI))
-        self.im_chip_a = {m: P(img_pill(s(36), s(22), mix(SURFACE, ACCENT[m], 0.22), outline=mix(SURFACE, ACCENT[m], 0.6)))
-                          for m in ACCENT}
-        self.im_sec_n = P(img_circle(s(36), SURFACE))
-        self.im_sec_h = P(img_circle(s(36), SURFACE_HI))
+        # chips: plain numbers; a soft pill only on hover / for the chosen one
+        self.im_chip_n = P(Image.new("RGBA", (s(36), s(22)), (0, 0, 0, 0)))
+        self.im_chip_h = P(img_pill(s(36), s(22), SURFACE))
+        self.im_chip_a = {m: P(img_pill(s(36), s(22), mix(BG_TOP, ACCENT[m], 0.13))) for m in ACCENT}
+        self.im_add_n = P(img_pill(s(168), s(24), mix(BG_TOP, ACCENT["stopwatch"], 0.10)))
+        self.im_add_h = P(img_pill(s(168), s(24), mix(BG_TOP, ACCENT["stopwatch"], 0.20)))
+        # side buttons: bare icons, a faint circle on hover
+        self.im_sec_n = P(Image.new("RGBA", (s(38), s(38)), (0, 0, 0, 0)))
+        self.im_sec_h = P(img_circle(s(38), SURFACE))
         self.im_pri = {}
-        for m, c in list(ACCENT.items()) + [("done", DONE)]:
+        for m, g in GRAD.items():
             for kind in ("play", "pause", "check"):
-                self.im_pri[m, kind] = (P(img_button(s(48), c, kind, ON_ACCENT)),
-                                        P(img_button(s(48), mix(c, "#ffffff", 0.18), kind, ON_ACCENT)))
+                self.im_pri[m, kind] = (P(img_button(s(50), g, kind, ON_ACCENT)),
+                                        P(img_button(s(50), g, kind, ON_ACCENT, lighten=0.15)))
         self.im_icon_xs_n = P(Image.new("RGBA", (s(18), s(18)), (0, 0, 0, 0)))
         self.im_icon_xs_h = P(img_circle(s(18), SURFACE_HI))
         rp = ring_pad(s(RING_W))
@@ -448,9 +541,8 @@ class App:
                                   highlightthickness=0, bg=BG_TOP)
         self.full_bg = c.create_image(0, 0, anchor="nw", image=self.bg_full[self.mode])
 
-        # segmented tabs
-        c.create_image(s(SEG_X), s(12), anchor="nw", image=self.im_seg, tags=("g_top",))
-        self.knob = c.create_image(s(SEG_X + 2), s(14), anchor="nw", image=self.im_knob, tags=("g_top",))
+        # tabs: plain text, with a small gradient bar under the active one
+        self.knob = c.create_image(0, s(37), anchor="nw", image=self.im_knob[self.mode], tags=("g_top",))
         self.tab_text = {}
         for i, (m, label) in enumerate((("timer", "Timer"), ("stopwatch", "Stopwatch"))):
             x = s(self._tab_center(m))
@@ -484,9 +576,16 @@ class App:
         c.tag_bind("digits", "<Enter>", lambda e: c.configure(
             cursor="xterm" if self._can_edit() else ""))
         c.tag_bind("digits", "<Leave>", lambda e: c.configure(cursor=""))
-        self.sub = c.create_text(s(CX), s(CY + 30), text="", font=self.font_sub, fill=MUTED)
-        self.today_item = c.create_text(s(CX), s(CY - 37), text="", font=self.font_sub,
-                                        fill=mix(MUTED, FAINT, 0.35))
+        self.sub = c.create_text(s(CX), s(CY - 33), text="", font=self.font_status, fill=MUTED)
+        today_col = mix(MUTED, FAINT, 0.25)
+        self.today_item = c.create_text(s(CX), s(CY + 31), text="", font=self.font_sub,
+                                        fill=today_col, tags=("b_today", "btn"))
+        self._buttons["b_today"] = dict(canvas=c, img=None, imgs=None, text=None, hover=False,
+                                        command=self.open_tracker)
+        c.tag_bind("b_today", "<Enter>", lambda e: (c.itemconfigure(self.today_item, fill=ACCENT["timer"]),
+                                                    c.configure(cursor="hand2")))
+        c.tag_bind("b_today", "<Leave>", lambda e: (c.itemconfigure(self.today_item, fill=today_col),
+                                                    c.configure(cursor="")))
 
         # preset chips (timer, idle)
         x0 = (FULL_W - (36 * len(PRESETS) + 6 * (len(PRESETS) - 1))) / 2 + 18
@@ -504,12 +603,12 @@ class App:
         # controls
         sec = (self.im_sec_n, self.im_sec_h)
         self._add_button(c, "b_reset", s(CX - 58), s(274), sec, self.reset, "g_ctrl",
-                         ICON_RESET, self.font_icon_m, TEXT)
+                         ICON_RESET, self.font_icon_m, mix(TEXT, MUTED, 0.35))
         self.pri_icon = "play"
         self._add_button(c, "b_toggle", s(CX), s(274), self.im_pri[self.mode, "play"],
                          self.toggle, "g_ctrl")
         self.third_text = self._add_button(c, "b_third", s(CX + 58), s(274), sec, self.third_action,
-                                           "g_ctrl", "+1", self.font_plus, TEXT)
+                                           "g_ctrl", "+1", self.font_plus, mix(TEXT, MUTED, 0.35))
         self._bind_canvas(c)
 
     def _build_mini(self):
@@ -607,6 +706,7 @@ class App:
                         ("<c>", self.toggle_compact), ("<C>", self.toggle_compact),
                         ("<p>", self.toggle_pin), ("<P>", self.toggle_pin),
                         ("<a>", self.add_stopwatch), ("<A>", self.add_stopwatch),
+                        ("<s>", self.open_tracker), ("<S>", self.open_tracker),
                         ("<Up>", lambda: self.arrow(60)), ("<Down>", lambda: self.arrow(-60)),
                         ("<Return>", self.edit_start), ("<Escape>", self.escape)):
             r.bind(seq, key(fn))
@@ -798,7 +898,7 @@ class App:
 
     # ------------------------------------------------------------------ rendering
     def _knob_target(self):
-        return self.s(SEG_X + 2 + (0 if self.mode == "timer" else SEG_W / 2))
+        return self.s(self._tab_center(self.mode) - 9)
 
     @staticmethod
     def _tab_center(mode):
@@ -819,7 +919,7 @@ class App:
         key = (round(progress * 1440), color, round(glow, 2))
         if self._ring_key.get(which) != key:
             self._ring_key[which] = key
-            photo.paste(img_ring(d, width, progress, color, glow))
+            photo.paste(img_ring(d, width, progress, GRAD[color], glow))
 
     def _view_state(self):
         """Everything both views need: (progress, colour, main, suffix, subtitle, running, glow)."""
@@ -828,17 +928,17 @@ class App:
             t = self.timer
             if t.state == FINISHED:
                 pulse = 0.5 + 0.5 * math.sin((now - (self._finish_t or now)) * 4.0)
-                return 1.0, DONE, "00:00", "", "time's up", False, 0.35 + 0.6 * pulse
+                return 1.0, "done", "00:00", "", "time's up", False, 0.35 + 0.6 * pulse
             prog = 1.0 if t.state == IDLE else t.progress
-            sub = {IDLE: "click or scroll to set", RUNNING: "focus", PAUSED: "paused"}[t.state]
-            return prog, ACCENT["timer"], fmt_countdown(t.remaining), "", sub, t.state == RUNNING, 0.55
+            sub = {IDLE: "ready", RUNNING: "focus", PAUSED: "paused"}[t.state]
+            return prog, "timer", fmt_countdown(t.remaining), "", sub, t.state == RUNNING, 0.6
         sw = self.stopwatch
         e = sw.elapsed
         main, suf = split_stopwatch(e)
         sub = "running" if sw.running else ("paused" if e > 0 else "stopwatch")
         if sw.laps:
             sub = f"lap {len(sw.laps) + 1}" if sw.running else sub
-        return (e % 60) / 60, ACCENT["stopwatch"], main, suf, sub, sw.running, 0.55
+        return (e % 60) / 60, "stopwatch", main, suf, sub, sw.running, 0.6
 
     def render(self):
         finished = self.timer.update()
@@ -862,13 +962,10 @@ class App:
         self._ring("full", self.im_ring, s(RING_D), s(RING_W), prog, color, glow)
         editing = bool(self.editing)
         self._show(c, "digits", not editing)
-        self._place_digits(c, self.dig_main, self.dig_suf, s(CX), s(CY + 8), "center", main, suf,
-                           self.digit_sizes, s(116))
-        if self._flash_msg:
-            sub = self._flash_msg[0]
-        elif editing:
-            sub = "enter to set · esc to cancel"
-        self._set_text(c, self.sub, text=sub, fill=DONE if finished else MUTED)
+        self._place_digits(c, self.dig_main, self.dig_suf, s(CX), s(CY + 11), "center", main, suf,
+                           self.digit_sizes, s(122))
+        self.status = sub
+        self._set_text(c, self.sub, text=spaced(sub), fill=DONE if finished else MUTED)
         self._set_text(c, self.today_item, text="today " + fmt_total(self.log.today))
 
         # tabs
@@ -876,7 +973,8 @@ class App:
         self.knob_x += (target - self.knob_x) * 0.45
         if abs(target - self.knob_x) < 0.6:
             self.knob_x = target
-        c.coords(self.knob, self.knob_x, s(14))
+        c.coords(self.knob, self.knob_x, s(37))
+        c.itemconfigure(self.knob, image=self.im_knob[self.mode])
         for m, item in self.tab_text.items():
             self._set_text(c, item, fill=TEXT if m == self.mode else MUTED)
         other = "stopwatch" if self.mode == "timer" else "timer"
@@ -919,20 +1017,24 @@ class App:
             laps = self.stopwatch.laps
             line = "   ".join(f"lap {i + 1}  {fmt_stopwatch(laps[i][0])}"
                               for i in range(len(laps) - 1, max(-1, len(laps) - 3), -1))
+        message = self._flash_msg[0] if self._flash_msg else (
+            "enter to set · esc to cancel" if editing else None)
+        if message:
+            line = message
         self._set_text(c, self.line, text=line, fill=DONE if finished else MUTED)
 
         chrome = self.pointer_inside or not running or editing
         self._show(c, "g_top", chrome)
         self._show(c, self.tab_dot, other_running and chrome)
         self._show(c, "g_ctrl", chrome)
-        self._show(c, "g_chips", idle_timer and chrome)
+        self._show(c, "g_chips", idle_timer and chrome and not message)
         show_add = (self.mode == "stopwatch" and not self.stopwatch.running
-                    and self.sw_unadded() >= 1 and chrome)
+                    and self.sw_unadded() >= 1 and chrome and not message)
         if show_add:
             self._set_text(c, self.add_text,
                            text=f"+ add {split_stopwatch(self.sw_unadded())[0]} to today")
         self._show(c, "g_add", show_add)
-        self._show(c, "g_line", not idle_timer and not show_add)
+        self._show(c, "g_line", (not idle_timer and not show_add) or bool(message))
 
         # buttons
         self.pri_icon = "check" if finished else ("pause" if running else "play")
@@ -975,6 +1077,8 @@ class App:
             self._update_pointer()
             self.render()
         self._update_tray_title()
+        if self.tracker:
+            self.tracker.tick()
 
     # ------------------------------------------------------------------ geometry + settings
     def _apply_geometry(self, x=None, y=None):
@@ -1167,6 +1271,13 @@ class App:
         finally:
             m.grab_release()
 
+    def open_tracker(self):
+        """Open (or close, if open) the study tracker window."""
+        if self.tracker:
+            self.tracker.close()
+        else:
+            self.tracker = TrackerWindow(self)
+
     def open_data_folder(self):
         try:
             os.startfile(os.path.dirname(self.db_path))
@@ -1235,6 +1346,7 @@ class App:
                              default=True),
             pystray.MenuItem(lambda _i: "Pause" if self._active_running() else "Start", later(self.toggle)),
             pystray.MenuItem("Reset", later(self.reset)),
+            pystray.MenuItem("Study tracker", later(self.open_tracker)),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit Study Timer", later(self.quit)),
         )
@@ -1274,6 +1386,8 @@ class App:
             except Exception:
                 pass
         self.store.close()
+        if self.tracker:
+            self.tracker.close()
         self._stop_chime()
         if self._loop_job:
             self.root.after_cancel(self._loop_job)
@@ -1283,6 +1397,338 @@ class App:
             except Exception:
                 pass
         self.root.destroy()
+
+
+# ----------------------------------------------------------------------------- study tracker
+TRACK_EMPTY = "#1b2033"
+TRACK_FUTURE = "#131726"
+# 0 none, 1 <2h, 2 2-4h, 3 4-6h, 4 6-8h, 5 8h+ (max): mint shades, deep to near-white
+LEVEL_COLORS = [TRACK_EMPTY, "#174a3b", "#1f7d5f", "#36b888", MINT, "#d6fbe9"]
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+
+
+def img_cells(w, h, rects, radius=2):
+    """All heatmap squares as one anti-aliased image. rects: [(x0, y0, x1, y1, colour)]."""
+    W, H = w * SS, h * SS
+    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    for x0, y0, x1, y1, col in rects:
+        d.rounded_rectangle((x0 * SS, y0 * SS, x1 * SS - 1, y1 * SS - 1), radius=radius * SS,
+                            fill=rgb(col) + (255,))
+    return im.resize((w, h), Image.LANCZOS)
+
+
+class TrackerWindow:
+    """LeetCode-style year heatmap of hours studied per day, in its own floating window."""
+    PAD, CELL, GAP, MGAP = 20, 9, 2.5, 6   # logical px
+    GRID_Y = 74
+
+    def __init__(self, app):
+        self.app = app
+        self.s = app.s
+        self.view = "past"          # "past" = the past year, or a calendar year (int)
+        self._last_refresh = 0.0
+        self._press = None
+        self._dragging = False
+        self.cells = []             # [(x0, y0, x1, y1, date, seconds)] in canvas px
+        self.cell_levels = {}       # date -> colour level (for tests and tooltips)
+        s = self.s
+        F = lambda fam, px: tkfont.Font(app.root, family=fam, size=-s(px))
+        self.f_big = F(app.f_text, 22)
+        self.f_text = F(app.f_small, 11.5)
+        self.f_bold = F(app.f_text, 11.5)
+        self.f_small = F(app.f_small, 10)
+        self.f_icon = app.font_icon_s
+
+        t = self.top = tk.Toplevel(app.root)
+        t.withdraw()
+        t.overrideredirect(True)
+        t.configure(bg=BG_TOP)
+        t.attributes("-topmost", app.pinned)
+        self.c = tk.Canvas(t, bd=0, highlightthickness=0, bg=BG_TOP)
+        self.c.pack()
+        self.c.bind("<ButtonPress-1>", self._on_press)
+        self.c.bind("<B1-Motion>", self._on_motion)
+        self.c.bind("<ButtonRelease-1>", self._on_release)
+        self.c.bind("<Motion>", self._on_hover)
+        self.c.bind("<Leave>", lambda e: self._tooltip(None))
+        t.title("Study tracker")
+        for key in ("<Escape>", "<s>", "<S>"):  # same keys as the main window: S toggles it
+            t.bind(key, lambda e: self.close())
+        self.draw()
+        self._place()
+        t.deiconify()
+        t.after(20, lambda: round_corners(int(t.wm_frame(), 16)))
+        t.focus_force()
+
+    # -- data
+    def _range(self):
+        today = self.today()
+        if self.view == "past":
+            return tr.past_year_range(today)
+        return tr.year_range(self.view)
+
+    def today(self):
+        return dt_date.fromisoformat(self.app.log._today())
+
+    # -- drawing
+    def draw(self):
+        app, s, c = self.app, self.s, self.c
+        c.delete("all")
+        days = dict(app.log.days)   # live: includes the session that is running right now
+        data = tr.by_date(days)
+        today = self.today()
+        start, end = self._range()
+        months = tr.layout(start, end)
+        info = tr.summary(days, start, end, today)
+
+        pitch = self.CELL + self.GAP
+        ncols = sum(len(cols) for _y, _m, cols in months)
+        grid_w = ncols * pitch - self.GAP + (len(months) - 1) * self.MGAP
+        W = max(560, int(self.PAD * 2 + grid_w))
+        H = 226
+        self.W, self.H = W, H
+        c.configure(width=s(W), height=s(H))
+        self._bg = ImageTk.PhotoImage(img_background(s(W), s(H), GLOW["timer"], (s(W * 0.3), s(40)), s(180), 0.06),
+                                      master=app.root)
+        c.create_image(0, 0, anchor="nw", image=self._bg)
+
+        # header: "152.5 hours studied in the past year"
+        hours = info["total_seconds"] / 3600
+        num = f"{hours:,.1f}" if hours < 100 else f"{hours:,.0f}"
+        x = s(self.PAD)
+        c.create_text(x, s(30), text=num, font=self.f_big, fill=TEXT, anchor="w", tags=("header",))
+        x += self.f_big.measure(num) + s(8)
+        span = "in the past year" if self.view == "past" else f"in {self.view}"
+        c.create_text(x, s(32), text=f"hours studied {span}", font=self.f_text, fill=MUTED, anchor="w",
+                      tags=("header",))
+        self.header_text = f"{num} hours studied {span}"
+
+        # stats line
+        best = info["best_day"]
+        parts = [("Active days", str(info["active_days"])),
+                 ("Max streak", str(info["max_streak"])),
+                 ("Current streak", str(info["current_streak"])),
+                 ("Best day", tr.fmt_hm(best[1]) if best else "-"),
+                 ("Average", tr.fmt_hm(info["average_seconds"]))]
+        self.stats_text = "   ".join(f"{k}: {v}" for k, v in parts)
+        x = s(self.PAD)
+        for k, v in parts:
+            c.create_text(x, s(56), text=k + ": ", font=self.f_small, fill=MUTED, anchor="w")
+            x += self.f_small.measure(k + ": ")
+            c.create_text(x, s(56), text=v, font=self.f_bold, fill=TEXT, anchor="w")
+            x += self.f_bold.measure(v) + s(16)
+
+        # view selector + close
+        label = ("Past year" if self.view == "past" else str(self.view)) + "  \u25be"
+        bw = self.f_small.measure(label) / self.app.scale + 22
+        self._sel_img = ImageTk.PhotoImage(img_pill(s(bw), s(24), SURFACE), master=app.root)
+        self._sel_img_h = ImageTk.PhotoImage(img_pill(s(bw), s(24), SURFACE_HI), master=app.root)
+        bx = W - 44 - bw / 2
+        sel = c.create_image(s(bx), s(30), image=self._sel_img, tags=("t_view", "tbtn"))
+        c.create_text(s(bx), s(30), text=label, font=self.f_small, fill=TEXT, tags=("t_view", "tbtn"))
+        self._hover_swap("t_view", sel, self._sel_img, self._sel_img_h)
+        self._x_n = ImageTk.PhotoImage(Image.new("RGBA", (s(22), s(22)), (0, 0, 0, 0)), master=app.root)
+        self._x_h = ImageTk.PhotoImage(img_circle(s(22), SURFACE_HI), master=app.root)
+        xb = c.create_image(s(W - 20), s(30), image=self._x_n, tags=("t_close", "tbtn"))
+        c.create_text(s(W - 20), s(30), text=ICON_CLOSE, font=self.f_icon, fill=MUTED, tags=("t_close", "tbtn"))
+        self._hover_swap("t_close", xb, self._x_n, self._x_h)
+
+        # the grid
+        x0 = (W - grid_w) / 2
+        y0 = self.GRID_Y
+        rects, self.cells, self.cell_levels = [], [], {}
+        x = 0.0
+        for i, (yy, mm, cols) in enumerate(months):
+            mx = x
+            for col in cols:
+                for d in col:
+                    secs = data.get(d, 0.0)
+                    if d > today:
+                        lvl, col_ = None, TRACK_FUTURE
+                    else:
+                        lvl = tr.level(secs)
+                        col_ = LEVEL_COLORS[lvl]
+                    r = tr.row_of(d)
+                    cx0, cy0 = x, r * pitch
+                    rects.append((cx0, cy0, cx0 + self.CELL, cy0 + self.CELL, col_))
+                    self.cells.append((s(x0 + cx0), s(y0 + cy0), s(x0 + cx0 + self.CELL),
+                                       s(y0 + cy0 + self.CELL), d, secs))
+                    self.cell_levels[d] = lvl
+                x += pitch
+            label_x = (mx + x - self.GAP) / 2
+            c.create_text(s(x0 + label_x), s(y0 + 7 * pitch + 10), text=MONTHS[mm - 1],
+                          font=self.f_small, fill=MUTED)
+            x += self.MGAP
+        gh = 7 * pitch - self.GAP
+        self._grid = ImageTk.PhotoImage(img_cells(s(grid_w), s(gh), [
+            tuple(v * app.scale for v in r[:4]) + (r[4],) for r in rects], radius=2 * app.scale),
+            master=app.root)
+        c.create_image(s(x0), s(y0), anchor="nw", image=self._grid)
+
+        # legend
+        ly = y0 + 7 * pitch + 34
+        c.create_text(s(self.PAD), s(ly), text="each step = 2 hours  \u00b7  8 hours or more is the max",
+                      font=self.f_small, fill=FAINT, anchor="w")
+        lx = W - self.PAD - self.f_small.measure("More") / app.scale
+        c.create_text(s(lx), s(ly), text="More", font=self.f_small, fill=MUTED, anchor="w")
+        lrects = []
+        for i in range(5, -1, -1):
+            lx -= self.CELL + 3
+            lrects.append((lx, ly - self.CELL / 2, i))
+        lx -= 6
+        c.create_text(s(lx), s(ly), text="Less", font=self.f_small, fill=MUTED, anchor="e")
+        lx0 = min(r[0] for r in lrects)
+        self._legend = ImageTk.PhotoImage(img_cells(
+            s((self.CELL + 3) * 6), s(self.CELL),
+            [((r[0] - lx0) * app.scale, 0, (r[0] - lx0 + self.CELL) * app.scale, self.CELL * app.scale,
+              LEVEL_COLORS[r[2]]) for r in lrects], radius=2 * app.scale), master=app.root)
+        c.create_image(s(lx0), s(ly - self.CELL / 2), anchor="nw", image=self._legend)
+        self.legend = [(s(r[0]), s(r[1]), s(r[0] + self.CELL), s(r[1] + self.CELL), r[2]) for r in lrects]
+
+        self.tip_bg = c.create_rectangle(0, 0, 0, 0, fill=SURFACE_HI, outline=BORDER, state="hidden")
+        self.tip = c.create_text(0, 0, text="", font=self.f_small, fill=TEXT, state="hidden")
+        self._last_refresh = self.app.clock()
+
+    def _hover_swap(self, tag, item, normal, hover):
+        c = self.c
+        c.tag_bind(tag, "<Enter>", lambda e: (c.itemconfigure(item, image=hover), c.configure(cursor="hand2")))
+        c.tag_bind(tag, "<Leave>", lambda e: (c.itemconfigure(item, image=normal), c.configure(cursor="")))
+
+    def _place(self):
+        """Open next to the main window (left of it if there is room), on the same screen."""
+        r, s = self.app.root, self.s
+        w, h = s(self.W), s(self.H)
+        mx, my = self.app._win_pos()
+        mw = r.winfo_width()
+        vx, vy, vw, vh = virtual_screen(r)
+        x = mx - w - s(12)
+        if x < vx:
+            x = mx + mw + s(12)
+        x = int(min(max(x, vx), vx + vw - w))
+        y = int(min(max(my, vy), vy + vh - h))
+        self.top.geometry(f"{w}x{h}+{x}+{y}")
+
+    # -- interaction
+    def _tag_at(self):
+        for item in self.c.find_withtag("current"):
+            for t in self.c.gettags(item):
+                if t in ("t_view", "t_close"):
+                    return t
+        return None
+
+    def _on_press(self, e):
+        self._press = (e.x_root, e.y_root, self.top.winfo_x(), self.top.winfo_y(), self._tag_at())
+        self._dragging = False
+
+    def _on_motion(self, e):
+        if not self._press or self._press[4]:
+            return
+        x0, y0, wx, wy, _t = self._press
+        if abs(e.x_root - x0) + abs(e.y_root - y0) > 4:
+            self._dragging = True
+        if self._dragging:
+            self.top.geometry(f"+{wx + e.x_root - x0}+{wy + e.y_root - y0}")
+
+    def _on_release(self, e):
+        press, self._press = self._press, None
+        if self._dragging or not press:
+            self._dragging = False
+            return
+        tag = self._tag_at()
+        if tag and tag == press[4]:
+            self.close() if tag == "t_close" else self.open_view_menu()
+
+    def open_view_menu(self):
+        m = tk.Menu(self.top, tearoff=0)
+        m.add_command(label="Past year", command=lambda: self.set_view("past"))
+        for y in tr.available_years(self.app.log.days, self.today()):
+            m.add_command(label=str(y), command=lambda y=y: self.set_view(y))
+        self.view_menu = m
+        x, y = self.top.winfo_pointerxy()
+        try:
+            m.tk_popup(x, y)
+        finally:
+            m.grab_release()
+
+    def set_view(self, view):
+        self.view = view
+        self.draw()
+        self._place_keep()
+
+    def _place_keep(self):
+        """Resize in place after the content width changed."""
+        g = self.top.geometry()
+        pos = g[g.index("+"):] if "+" in g else ""
+        self.top.geometry(f"{self.s(self.W)}x{self.s(self.H)}{pos}")
+
+    def cell_at(self, x, y):
+        for x0, y0, x1, y1, d, secs in self.cells:
+            if x0 <= x < x1 and y0 <= y < y1:
+                return d, secs
+        return None
+
+    def _on_hover(self, e):
+        if self._press:
+            return
+        hit = self.cell_at(e.x, e.y)
+        if hit:
+            d, secs = hit
+            if d > self.today():
+                text = d.strftime("%a, %b %d, %Y").replace(" 0", " ")
+            else:
+                what = tr.fmt_hm(secs) + " studied" if secs >= tr.ACTIVE_SECONDS else "No study"
+                text = f"{what}  \u00b7  " + d.strftime("%a, %b %d, %Y").replace(" 0", " ")
+            self._tooltip(text, e.x, e.y)
+            return
+        for x0, y0, x1, y1, lvl in self.legend:
+            if x0 <= e.x < x1 and y0 <= e.y < y1:
+                self._tooltip(tr.LEVEL_LABELS[lvl], e.x, e.y)
+                return
+        self._tooltip(None)
+
+    def _tooltip(self, text, x=0, y=0):
+        c, s = self.c, self.s
+        if not text:
+            c.itemconfigure(self.tip, state="hidden")
+            c.itemconfigure(self.tip_bg, state="hidden")
+            self.tip_text = None
+            return
+        self.tip_text = text
+        w = self.f_small.measure(text) + s(16)
+        h = s(22)
+        tx = min(max(x, w / 2 + s(4)), s(self.W) - w / 2 - s(4))
+        ty = y - s(20) if y > s(40) else y + s(24)
+        c.coords(self.tip_bg, tx - w / 2, ty - h / 2, tx + w / 2, ty + h / 2)
+        c.coords(self.tip, tx, ty)
+        c.itemconfigure(self.tip, text=text, state="normal")
+        c.itemconfigure(self.tip_bg, state="normal")
+        c.tag_raise(self.tip_bg)
+        c.tag_raise(self.tip)
+
+    def tick(self):
+        """Called by the app loop: keep the numbers live while studying (every 30 s)."""
+        if self.app.clock() - self._last_refresh >= 30 and not self._press:
+            self.draw()
+
+    def close(self):
+        if self.app.tracker is self:
+            self.app.tracker = None
+        try:
+            self.top.destroy()
+        except tk.TclError:
+            pass
+
+
+def virtual_screen(root):
+    """(x, y, width, height) of the whole desktop across all monitors, in pixels."""
+    if IS_WIN:
+        try:
+            u = ctypes.windll.user32
+            return u.GetSystemMetrics(76), u.GetSystemMetrics(77), u.GetSystemMetrics(78), u.GetSystemMetrics(79)
+        except Exception:
+            pass
+    return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
 
 
 # ----------------------------------------------------------------------------- entry

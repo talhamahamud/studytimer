@@ -161,7 +161,7 @@ class UITest(unittest.TestCase):
         self.assertIn("ends at", self.text(a.line))
         self.tick(61)
         self.assertEqual(self.digits(), "03:59")
-        self.assertEqual(self.text(a.sub), "focus")
+        self.assertEqual(self.text(a.sub), timer_app.spaced("focus"))
         self.shot("02_timer_running")
 
         self.click("b_toggle")  # pause
@@ -177,7 +177,7 @@ class UITest(unittest.TestCase):
 
         self.tick(299)
         self.assertEqual(a.timer.state, FINISHED)
-        self.assertEqual(self.text(a.sub), "time's up")
+        self.assertEqual(self.text(a.sub), timer_app.spaced("time's up"))
         self.assertEqual(a.pri_icon, "check")
         self.shot("03_timer_done")
 
@@ -269,7 +269,7 @@ class UITest(unittest.TestCase):
         a.editing[0].event_generate("<Return>")
         self.pump()
         self.assertEqual(self.digits(), "1:30:00")  # unchanged
-        self.assertIn("try", self.text(a.sub))  # hint shown
+        self.assertIn("try", self.text(a.line))  # hint shown
 
         self.foreground()
         self.click("digits")
@@ -307,7 +307,7 @@ class UITest(unittest.TestCase):
         self.assertEqual(self.digits(), "01:23.04")
         self.assertIn("lap 2  00:05.50", self.text(a.line))
         self.assertIn("lap 1  00:12.34", self.text(a.line))
-        self.assertEqual(self.text(a.sub), "lap 3")
+        self.assertEqual(self.text(a.sub), timer_app.spaced("lap 3"))
         self.shot("06_stopwatch_running")
         self.click("b_toggle")
         self.tick(30)
@@ -535,7 +535,7 @@ class UITest(unittest.TestCase):
         self.click("b_add")
         self.assertEqual(self.today(), "today 12m")
         self.assertFalse(self.visible("g_add"))  # can't add the same time twice
-        self.assertIn("added 12:34", self.text(a.sub))
+        self.assertIn("added 12:34", self.text(a.line))
         self.click("b_toggle")
         self.tick(180)
         self.click("b_toggle")
@@ -723,6 +723,142 @@ class UITest(unittest.TestCase):
         root2.destroy()
         self.root = tk.Tk()
         self.app._loop_job = None
+
+    # -- study tracker
+    def seed_days(self):
+        H = 3600
+        self.app.log.days.update({"2026-12-20": 0.5 * H, "2026-12-19": 3 * H, "2026-12-18": 5 * H,
+                                  "2026-12-17": 7 * H, "2026-12-16": 9 * H, "2026-12-14": 30,
+                                  "2026-03-02": 2 * H, "2025-06-01": 4 * H})
+
+    def open_tracker_by_click(self):
+        self.click("b_today")
+        self.pump()
+        self.assertIsNotNone(self.app.tracker)
+        return self.app.tracker
+
+    def test_tracker_opens_from_today_label_and_shows_levels(self):
+        import datetime as dt
+        D = dt.date
+        self.seed_days()
+        t = self.open_tracker_by_click()
+        self.assertEqual(t.top.state(), "normal")
+        self.assertEqual(t.header_text, "26.5 hours studied in the past year")
+        self.assertIn("Active days: 6", t.stats_text)
+        self.assertIn("Max streak: 5", t.stats_text)      # 16th-20th
+        self.assertIn("Current streak: 5", t.stats_text)
+        self.assertIn("Best day: 9h", t.stats_text)
+        lv = t.cell_levels
+        self.assertEqual([lv[D(2026, 12, d)] for d in (14, 15, 16, 17, 18, 19, 20)], [0, 0, 5, 4, 3, 2, 1])
+        self.assertEqual(lv[D(2026, 3, 2)], 2)
+        self.assertNotIn(D(2025, 6, 1), lv)              # before the past-year range
+        self.assertEqual(len(t.cells), (D(2026, 12, 20) - D(2025, 12, 1)).days + 1)
+        self.assertEqual(len({c[4] for c in t.cells}), len(t.cells))  # every day once
+        # squares never overlap
+        boxes = sorted((c[0], c[1], c[2], c[3]) for c in t.cells)
+        for a, b in zip(boxes, boxes[1:]):
+            self.assertTrue(a[2] <= b[0] or a[1] >= b[3] or a[3] <= b[1] or a[0] == b[0])
+        self.shot_tracker("12_tracker")
+
+    def test_tracker_hover_tooltip(self):
+        import datetime as dt
+        self.seed_days()
+        t = self.open_tracker_by_click()
+        x0, y0, x1, y1, d, secs = next(c for c in t.cells if c[4] == dt.date(2026, 12, 17))
+        t.c.event_generate("<Motion>", x=(x0 + x1) // 2, y=(y0 + y1) // 2)
+        self.pump()
+        self.assertEqual(t.tip_text, "7h studied  \u00b7  Thu, Dec 17, 2026")
+        x0, y0, x1, y1, d, secs = next(c for c in t.cells if c[4] == dt.date(2026, 12, 15))
+        t.c.event_generate("<Motion>", x=(x0 + x1) // 2, y=(y0 + y1) // 2)
+        self.pump()
+        self.assertTrue(t.tip_text.startswith("No study"))
+        lx0, ly0, lx1, ly1, lvl = next(l for l in t.legend if l[4] == 5)
+        t.c.event_generate("<Motion>", x=(lx0 + lx1) // 2, y=(ly0 + ly1) // 2)
+        self.pump()
+        self.assertEqual(t.tip_text, "8h or more")
+        t.c.event_generate("<Motion>", x=2, y=2)
+        self.pump()
+        self.assertIsNone(t.tip_text)
+
+    def test_tracker_year_view_and_close(self):
+        import datetime as dt
+        self.seed_days()
+        t = self.open_tracker_by_click()
+        popups = []
+        orig = tk.Menu.tk_popup
+        tk.Menu.tk_popup = lambda m, x, y, entry="": popups.append(m)
+        try:
+            c = t.c
+            x1, y1, x2, y2 = c.bbox("t_view")
+            x, y = (x1 + x2) // 2, (y1 + y2) // 2
+            c.event_generate("<Motion>", x=x, y=y)
+            c.event_generate("<ButtonPress-1>", x=x, y=y)
+            c.event_generate("<ButtonRelease-1>", x=x, y=y)
+            self.pump()
+            m = t.view_menu
+            labels = [m.entrycget(i, "label") for i in range(m.index("end") + 1)]
+            self.assertEqual(labels, ["Past year", "2026", "2025"])
+            m.invoke(2)  # 2025
+        finally:
+            tk.Menu.tk_popup = orig
+        self.pump()
+        self.assertEqual(t.header_text, "4.0 hours studied in 2025")
+        self.assertEqual(len(t.cells), 365)
+        self.assertEqual(t.cell_levels[dt.date(2025, 6, 1)], 3)
+        t.set_view(2026)
+        self.assertEqual(len(t.cells), 365)
+        self.assertIsNone(t.cell_levels[dt.date(2026, 12, 25)])  # future day: not coloured
+        # close with the x button
+        c = t.c
+        x1, y1, x2, y2 = c.bbox("t_close")
+        x, y = (x1 + x2) // 2, (y1 + y2) // 2
+        c.event_generate("<Motion>", x=x, y=y)
+        c.event_generate("<ButtonPress-1>", x=x, y=y)
+        c.event_generate("<ButtonRelease-1>", x=x, y=y)
+        self.pump()
+        self.assertIsNone(self.app.tracker)
+
+    def test_tracker_key_and_live_update(self):
+        a = self.app
+        self.key("s")
+        self.assertIsNotNone(a.tracker)
+        t = a.tracker
+        self.assertEqual(t.header_text, "0.0 hours studied in the past year")
+        self.click("b_toggle")  # study while it is open
+        self.tick(1800)
+        self.clock.t += 31  # next refresh is due
+        t.tick()
+        self.pump()
+        # the 25-minute timer finished: 25 min counted, not the extra 5 -> 0.4 h
+        self.assertEqual(t.header_text, "0.4 hours studied in the past year")
+        self.key("s")  # S again closes it (main window focused)
+        self.assertIsNone(a.tracker)
+        self.key("s")
+        t = a.tracker
+        t.top.focus_force()  # the tracker itself has the keyboard focus
+        self.pump()
+        t.top.event_generate("<KeyPress-s>")
+        self.pump()
+        self.assertIsNone(a.tracker)
+        self.key("s")
+        a.tracker.top.focus_force()
+        self.pump()
+        a.tracker.top.event_generate("<KeyPress-Escape>")
+        self.pump()
+        self.assertIsNone(a.tracker)
+
+    def shot_tracker(self, name):
+        if not SHOTS:
+            return
+        from PIL import ImageGrab
+        t = self.app.tracker.top
+        t.geometry("+300+300")
+        for _ in range(5):
+            self.root.update()
+        self.root.after(250)
+        self.root.update()
+        box = (t.winfo_rootx(), t.winfo_rooty(), t.winfo_rootx() + t.winfo_width(), t.winfo_rooty() + t.winfo_height())
+        ImageGrab.grab(box, all_screens=True).save(os.path.join(SHOTS, name + ".png"))
 
     def test_chime_file(self):
         path = os.path.join(self.tmp, "c.wav")
