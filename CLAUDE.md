@@ -5,7 +5,7 @@ It works like the Microsoft Clock app but is smaller and calmer, and it stays on
 The user runs it as an installed `.exe` that is pinned to the Windows taskbar.
 
 Stack: Python 3.12, Tkinter (UI), Pillow (anti-aliased drawing), pystray (tray icon), PyInstaller (exe).
-This folder is not a git repo.
+Git repo: https://github.com/talhamahamud/studytimer (branch `main`, MIT license). `build/`, caches and `*.db` files are git-ignored; the user's real data lives in `%APPDATA%\StudyTimer`, never in the repo.
 
 ## Files
 
