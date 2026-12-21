@@ -119,3 +119,41 @@ def fmt_hm(seconds):
     if h and m:
         return f"{h}h {m:02d}m"
     return f"{h}h" if h else f"{m}m"
+
+
+# ----------------------------------------------------------------------------- tags
+UNTAGGED = "Untagged"
+
+
+def range_seconds(days, start, end):
+    """Total seconds of {'YYYY-MM-DD': seconds} between start and end (inclusive)."""
+    return sum(s for d, s in by_date(days).items() if start <= d <= end)
+
+
+def tag_breakdown(tag_days, tags, start, end, today, total=None):
+    """Time per tag for start..end, biggest first, for the tracker's "By tag" bars.
+
+    tag_days: {tag_id: {day: seconds}} with None for untagged time (db.Store.tag_day_totals)
+    tags:     [{"id", "name", "color", ...}] (deleted tags in tag_days are ignored)
+    total:    all study time in the range (for the share); defaults to tagged + untagged.
+    Returns [{"id", "name", "color", "seconds", "last7", "share"}]; untagged comes last.
+    A session with several tags counts in full for each, so shares can add up to over 100%."""
+    week = (today - dt.timedelta(days=6), today)
+    rows = []
+    for t in tags:
+        days = tag_days.get(t["id"], {})
+        secs = range_seconds(days, start, end)
+        if secs >= ACTIVE_SECONDS:
+            rows.append(dict(id=t["id"], name=t["name"], color=t["color"], seconds=secs,
+                             last7=range_seconds(days, *week)))
+    rows.sort(key=lambda r: -r["seconds"])
+    untagged = tag_days.get(None, {})
+    secs = range_seconds(untagged, start, end)
+    if secs >= ACTIVE_SECONDS:
+        rows.append(dict(id=None, name=UNTAGGED, color=None, seconds=secs,
+                         last7=range_seconds(untagged, *week)))
+    if total is None:
+        total = sum(r["seconds"] for r in rows)
+    for r in rows:
+        r["share"] = r["seconds"] / total if total > 0 else 0.0
+    return rows

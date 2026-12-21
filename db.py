@@ -15,12 +15,23 @@ import uuid
 
 DB_NAME = "studytimer.db"
 BACKUP_SUBDIR = "StudyTimer"
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"   # 2: tags + session_tags
 
 COLUMNS = {
     "sessions": ("id", "kind", "day", "started_at", "ended_at", "seconds", "planned"),
     "meta": ("key", "value"),
+    "tags": ("id", "name", "color", "position", "created_at"),
+    "session_tags": ("id", "session_id", "tag_id"),   # id = "<session_id>:<tag_id>"
 }
+CORE_TABLES = ("sessions", "meta")  # a database from before tags (schema 1) is still valid
+
+# calm colours that sit on the dark night background; new tags take the next unused one
+TAG_COLORS = ["#6ee7b7", "#7dd3fc", "#c4b5fd", "#f9a8d4", "#fcd38d", "#fdba8c",
+              "#bef264", "#5eead4", "#fca5a5", "#cbd5e1"]
+# the user's own examples, added once; fixed ids so a restore from the backup can't duplicate them
+DEFAULT_TAGS = [("tag-quran", "Quran"), ("tag-deep-work", "Deep Work"),
+                ("tag-research-paper", "Research Paper"), ("tag-study", "Study"), ("tag-book", "Book")]
+TAG_MAX_LEN = 24
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -37,6 +48,20 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE TABLE IF NOT EXISTS tags (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    color      TEXT NOT NULL,
+    position   INTEGER NOT NULL DEFAULT 0,   -- order in the tag picker
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_tags (    -- a session can have several tags
+    id         TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    tag_id     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS session_tags_session ON session_tags(session_id);
+CREATE INDEX IF NOT EXISTS session_tags_tag ON session_tags(tag_id);
 """
 
 
@@ -70,10 +95,22 @@ def _connect(path, wal=False):
     return con
 
 
+def clean_tag_name(name):
+    """Trimmed, single-spaced, at most TAG_MAX_LEN characters ('' if nothing is left)."""
+    return " ".join(str(name or "").split())[:TAG_MAX_LEN].strip()
+
+
 def _init_schema(con):
     con.executescript(SCHEMA)
     con.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
+    con.execute("UPDATE meta SET value = ? WHERE key = 'schema_version' AND CAST(value AS INTEGER) < ?",
+                (SCHEMA_VERSION, int(SCHEMA_VERSION)))
     con.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('created_at', ?)", (now_iso(),))
+    if con.execute("SELECT 1 FROM meta WHERE key = 'tags_seeded'").fetchone() is None:
+        for i, (tid, name) in enumerate(DEFAULT_TAGS):
+            con.execute("INSERT OR IGNORE INTO tags(id, name, color, position, created_at) VALUES (?, ?, ?, ?, ?)",
+                        (tid, name, TAG_COLORS[i % len(TAG_COLORS)], i, now_iso()))
+        con.execute("INSERT INTO meta(key, value) VALUES ('tags_seeded', ?)", (now_iso(),))
     con.commit()
 
 
@@ -107,13 +144,123 @@ class Store:
             args = (day,)
         return [dict(zip(COLUMNS["sessions"], r)) for r in self.con.execute(q + " ORDER BY started_at", args)]
 
-    def save_session(self, sid, kind, day, started_at, ended_at, seconds, planned=None):
+    def save_session(self, sid, kind, day, started_at, ended_at, seconds, planned=None, tags=None):
+        """Insert or update a session. tags: list of tag ids to set on it (None = leave as is)."""
         with self.con:
             self.con.execute(
                 "INSERT INTO sessions(id, kind, day, started_at, ended_at, seconds, planned) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
                 "ended_at = excluded.ended_at, seconds = excluded.seconds, planned = excluded.planned",
                 (sid, kind, day, started_at, ended_at, round(float(seconds), 3), planned))
+            if tags is not None:
+                self._set_session_tags(sid, tags)
+
+    # -- tags
+    def tags(self):
+        """All tags in picker order: [{"id", "name", "color", "position", "created_at"}]."""
+        q = f"SELECT {', '.join(COLUMNS['tags'])} FROM tags ORDER BY position, created_at, name"
+        return [dict(zip(COLUMNS["tags"], r)) for r in self.con.execute(q)]
+
+    def tag(self, tid):
+        return next((t for t in self.tags() if t["id"] == tid), None)
+
+    def find_tag(self, name):
+        name = clean_tag_name(name).casefold()
+        return next((t for t in self.tags() if t["name"].casefold() == name), None)
+
+    def add_tag(self, name, color=None):
+        """Create a tag and return it; an existing tag with the same name (any case) is
+        returned instead of making a duplicate. Returns None for an empty name."""
+        name = clean_tag_name(name)
+        if not name:
+            return None
+        existing = self.find_tag(name)
+        if existing:
+            return existing
+        tags = self.tags()
+        if color is None:
+            used = [t["color"] for t in tags]
+            color = min(TAG_COLORS, key=lambda c: (used.count(c), TAG_COLORS.index(c)))
+        pos = max((t["position"] for t in tags), default=-1) + 1
+        tid = "tag-" + new_id()
+        with self.con:
+            self.con.execute("INSERT INTO tags(id, name, color, position, created_at) VALUES (?, ?, ?, ?, ?)",
+                             (tid, name, color, pos, now_iso()))
+        return self.tag(tid)
+
+    def rename_tag(self, tid, name):
+        """Returns True if renamed (False for an empty name or one another tag already has)."""
+        name = clean_tag_name(name)
+        other = self.find_tag(name) if name else None
+        if not name or (other and other["id"] != tid):
+            return False
+        with self.con:
+            self.con.execute("UPDATE tags SET name = ? WHERE id = ?", (name, tid))
+        return True
+
+    def set_tag_color(self, tid, color):
+        with self.con:
+            self.con.execute("UPDATE tags SET color = ? WHERE id = ?", (color, tid))
+
+    def move_tag(self, tid, step):
+        """Move a tag up (-1) or down (+1) in the picker."""
+        ids = [t["id"] for t in self.tags()]
+        if tid not in ids:
+            return
+        i = ids.index(tid)
+        j = min(max(i + step, 0), len(ids) - 1)
+        ids.insert(j, ids.pop(i))
+        with self.con:
+            self.con.executemany("UPDATE tags SET position = ? WHERE id = ?", list(enumerate(ids)))
+
+    def delete_tag(self, tid):
+        """Remove a tag; its sessions stay (and count as untagged if it was their only tag)."""
+        with self.con:
+            self.con.execute("DELETE FROM session_tags WHERE tag_id = ?", (tid,))
+            self.con.execute("DELETE FROM tags WHERE id = ?", (tid,))
+
+    def tag_seconds(self, tid):
+        row = self.con.execute("SELECT SUM(s.seconds) FROM sessions s JOIN session_tags st "
+                               "ON st.session_id = s.id WHERE st.tag_id = ?", (tid,)).fetchone()
+        return row[0] or 0.0
+
+    def _set_session_tags(self, sid, tags):
+        keep = list(dict.fromkeys(tags))  # no duplicates, order kept
+        self.con.execute("DELETE FROM session_tags WHERE session_id = ?", (sid,))
+        self.con.executemany("INSERT OR IGNORE INTO session_tags(id, session_id, tag_id) VALUES (?, ?, ?)",
+                             [(f"{sid}:{t}", sid, t) for t in keep])
+
+    def set_session_tags(self, sid, tags):
+        with self.con:
+            self._set_session_tags(sid, tags)
+
+    def session_tags(self, sid):
+        return [r[0] for r in self.con.execute(
+            "SELECT st.tag_id FROM session_tags st JOIN tags t ON t.id = st.tag_id "
+            "WHERE st.session_id = ? ORDER BY t.position", (sid,))]
+
+    def tag_day_totals(self):
+        """{tag_id: {day: seconds}} for every tag that has time, plus None: {day: seconds}
+        for sessions with no (existing) tag. A session with several tags counts for each."""
+        out = {}
+        for tid, day, secs in self.con.execute(
+                "SELECT st.tag_id, s.day, SUM(s.seconds) FROM sessions s "
+                "JOIN session_tags st ON st.session_id = s.id JOIN tags t ON t.id = st.tag_id "
+                "GROUP BY st.tag_id, s.day"):
+            out.setdefault(tid, {})[day] = secs
+        for day, secs in self.con.execute(
+                "SELECT s.day, SUM(s.seconds) FROM sessions s WHERE NOT EXISTS ("
+                "SELECT 1 FROM session_tags st JOIN tags t ON t.id = st.tag_id WHERE st.session_id = s.id) "
+                "GROUP BY s.day"):
+            out.setdefault(None, {})[day] = secs
+        return out
+
+    def multi_tagged_seconds(self):
+        """Seconds of sessions with 2+ tags (they count toward each, so tag totals overlap)."""
+        row = self.con.execute(
+            "SELECT SUM(seconds) FROM sessions WHERE id IN (SELECT st.session_id FROM session_tags st "
+            "JOIN tags t ON t.id = st.tag_id GROUP BY st.session_id HAVING COUNT(*) > 1)").fetchone()
+        return row[0] or 0.0
 
     def get_meta(self, key, default=None):
         row = self.con.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
@@ -144,6 +291,8 @@ def _valid_db(path):
                 return False
             for table, cols in COLUMNS.items():
                 have = [r[1] for r in con.execute(f"PRAGMA table_info({table})")]
+                if not have and table not in CORE_TABLES:
+                    continue  # made before this table existed: fine, it is added on sync
                 if not set(cols) <= set(have):
                     return False
             return True
@@ -178,23 +327,32 @@ def _full_copy(src_path, dst_path):
     os.replace(tmp, dst_path)
 
 
-def _mirror_rows(src_path, dst_path, plain_file=True):
+def _tables(con):
+    return {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
+def _mirror_rows(src_path, dst_path, plain_file=True, keep_extra=False):
     """Make dst's rows identical to src's. Returns (added, updated, removed).
-    plain_file: keep dst as one plain file (for the backup); False when dst is the main db."""
+    plain_file: keep dst as one plain file (for the backup); False when dst is the main db.
+    keep_extra: don't delete rows that only dst has (used when restoring into the main db)."""
     src = _connect(src_path)
     dst = _connect(dst_path)
     added = updated = removed = 0
     try:
         if plain_file:
             dst.execute("PRAGMA journal_mode = DELETE")
+        dst.executescript(SCHEMA)  # an older backup gets the newer tables
+        src_tables = _tables(src)
         with dst:
             for table, cols in COLUMNS.items():
+                if table not in src_tables:
+                    continue  # src is older than this table: nothing to copy, nothing to delete
                 key = cols[0]
                 sel = f"SELECT {', '.join(cols)} FROM {table}"
                 want = {r[0]: r for r in src.execute(sel)}
                 have = {r[0]: r for r in dst.execute(sel)}
                 put = [r for k, r in want.items() if have.get(k) != r]
-                gone = [(k,) for k in have if k not in want]
+                gone = [] if keep_extra else [(k,) for k in have if k not in want]
                 if put:
                     dst.executemany(f"INSERT OR REPLACE INTO {table} ({', '.join(cols)}) "
                                     f"VALUES ({', '.join('?' * len(cols))})", put)
@@ -226,7 +384,7 @@ def sync_backup(main_path, backup_folder):
         backup_ok = os.path.exists(dst) and _valid_db(dst)
         if main_ok and backup_ok and _count_sessions(main_path) == 0 and _count_sessions(dst) > 0:
             # main copy is empty (new PC / reinstall): bring the data back instead of wiping it
-            added, updated, removed = _mirror_rows(dst, main_path, plain_file=False)
+            added, updated, removed = _mirror_rows(dst, main_path, plain_file=False, keep_extra=True)
             result.update(ok=True, mode="restored", added=added, updated=updated, removed=removed)
             return result
         if not main_ok:

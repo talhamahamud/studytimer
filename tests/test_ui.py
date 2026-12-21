@@ -860,6 +860,372 @@ class UITest(unittest.TestCase):
         box = (t.winfo_rootx(), t.winfo_rooty(), t.winfo_rootx() + t.winfo_width(), t.winfo_rooty() + t.winfo_height())
         ImageGrab.grab(box, all_screens=True).save(os.path.join(SHOTS, name + ".png"))
 
+    # -- the time must not shake
+    def cell_layout(self):
+        """(x, y, font) of every shown character of the time."""
+        a, c = self.app, self.canvas()
+        holder = a.mini_main if a.compact else a.dig_main
+        return [(round(c.coords(i)[0]), round(c.coords(i)[1]), c.itemcget(i, "font"))
+                for i in a._digit_cells[holder] if c.itemcget(i, "text")]
+
+    def test_stopwatch_digits_stay_still(self):
+        """Proportional digits ("1" is narrower) used to re-centre the time on every frame,
+        so the running stopwatch shook sideways. Each digit now has a fixed-width cell."""
+        a = self.app
+        self.key("t")
+        self.click("b_toggle")
+        for compact in (False, True):
+            if compact:
+                self.key("c")
+            first = None
+            # times with many "1"s and none, and every centisecond pattern in between
+            for step in [0.01, 0.11, 1.0, 10.0, 0.37, 49.13, 61.0, 0.5, 100.0, 11.11] * 3:
+                self.tick(step)
+                layout = self.cell_layout()
+                self.assertEqual(len(layout), 8, self.digits())  # "mm:ss" + ".cc"
+                if first is None:
+                    first = layout
+                self.assertEqual(layout, first, f"the time moved at {self.digits()}")
+        self.key("c")
+        # the shown characters really are the time
+        c = self.canvas()
+        shown = "".join(c.itemcget(i, "text") for i in a._digit_cells[a.dig_main])
+        self.assertEqual(shown, self.digits())
+
+    def test_timer_digits_stay_still(self):
+        a = self.app
+        a.set_minutes(15)
+        self.click("b_toggle")
+        first = self.cell_layout()
+        for _ in range(40):
+            self.tick(7.3)  # 15:00 -> 10:08, through 14:11, 11:1x, ...
+            self.assertEqual(self.cell_layout(), first, f"the time moved at {self.digits()}")
+
+    def test_digits_hide_while_editing_and_change_shape(self):
+        a = self.app
+        self.click("digits")
+        self.assertFalse(self.visible("digits"))
+        a.editing[0].delete(0, "end")
+        a.editing[0].insert(0, "1:30:00")
+        a.edit_commit()
+        self.pump()
+        self.assertEqual(self.digits(), "1:30:00")
+        self.assertTrue(self.visible("digits"))
+        self.assertEqual(len(self.cell_layout()), 7)
+        a.set_minutes(5)
+        self.assertEqual(self.digits(), "05:00")
+        self.assertEqual(len(self.cell_layout()), 5)  # leftover cells are emptied
+
+    # -- tags
+    def click_in(self, c, tag):
+        """Click an item of another window's canvas (tag picker / tracker)."""
+        items = [i for i in c.find_withtag(tag) if c.itemcget(i, "state") != "hidden"]
+        self.assertTrue(items, f"{tag} is not there")
+        x1, y1, x2, y2 = c.bbox(*items)
+        x, y = (x1 + x2) // 2, (y1 + y2) // 2
+        c.event_generate("<Motion>", x=x, y=y)
+        c.event_generate("<ButtonPress-1>", x=x, y=y)
+        c.event_generate("<ButtonRelease-1>", x=x, y=y)
+        self.pump()
+
+    def sessions(self):
+        a = self.app
+        return [(r["kind"], round(r["seconds"]), a.store.session_tags(r["id"])) for r in a.store.sessions()]
+
+    def test_tag_line_and_picker_choose_several(self):
+        a = self.app
+        self.assertEqual(a.tagline_text, "+ tag")
+        self.assertTrue(self.visible("b_tags"))
+        self.click("b_tags")
+        p = a.tag_picker
+        self.assertIsNotNone(p)
+        self.assertEqual(p.top.state(), "normal")
+        self.assertEqual(p.rows, ["tag-quran", "tag-deep-work", "tag-research-paper", "tag-study", "tag-book"])
+        self.click_in(p.c, "p_row:tag-quran")
+        self.click_in(p.c, "p_row:tag-study")
+        self.assertEqual(a.tags_sel, ["tag-quran", "tag-study"])
+        self.assertEqual(p.hint_text, "2 chosen")
+        self.assertEqual(a.tagline_text, "Quran  Study")
+        self.shot_picker("14_tag_picker")
+        self.click_in(p.c, "p_row:tag-quran")  # click again: un-chosen
+        self.assertEqual(a.tagline_text, "Study")
+        self.click_in(p.c, "p_row:tag-book")
+        self.click_in(p.c, "p_row:tag-quran")  # kept in the picker's order, not click order
+        self.assertEqual(a.tags_sel, ["tag-quran", "tag-study", "tag-book"])
+        self.click_in(p.c, "p_clear")
+        self.assertEqual(a.tags_sel, [])
+        self.click_in(p.c, "p_row:tag-deep-work")
+        self.click("b_tags")  # the tag line again closes it
+        self.assertIsNone(a.tag_picker)
+        self.key("g")         # G opens it, Esc closes it
+        self.assertIsNotNone(a.tag_picker)
+        a.tag_picker.top.event_generate("<KeyPress-Escape>")
+        self.pump()
+        self.assertIsNone(a.tag_picker)
+        self.key("g")
+        self.click("b_reset")  # clicking the main window closes it too
+        self.assertIsNone(a.tag_picker)
+        # remembered across restarts
+        a._save_settings()
+        with open(self.cfg, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["tags"], ["tag-deep-work"])
+        self.shot("15_tagged")
+
+    def test_many_tags_fit_on_the_tag_line(self):
+        a = self.app
+        a.set_tags(a.tag_ids())
+        self.pump()
+        self.assertTrue(a.tagline_text.endswith(("+2", "+3", "+4")), a.tagline_text)
+        a.create_tag("A really long tag name here")
+        a.set_tags([a.tag_ids()[-1]])
+        self.assertTrue(a.tagline_text.startswith("A really"))
+        items = self.app.full.find_withtag("tagline")
+        x1, _y1, x2, _y2 = self.app.full.bbox(*items)
+        self.assertLessEqual(x2 - x1, a.s(200))
+        self.assertGreaterEqual(x1, 0)
+
+    def test_timer_time_is_saved_with_all_chosen_tags(self):
+        a = self.app
+        a.set_tags(["tag-quran", "tag-deep-work"])
+        self.click("b_toggle")
+        self.tick(600)
+        self.click("b_reset")
+        self.assertEqual(self.sessions(), [("timer", 600, ["tag-quran", "tag-deep-work"])])
+        totals = a.store.tag_day_totals()
+        self.assertEqual(round(totals["tag-quran"]["2026-12-20"]), 600)
+        self.assertEqual(round(totals["tag-deep-work"]["2026-12-20"]), 600)
+        self.assertNotIn(None, totals)
+        self.assertAlmostEqual(a.log.today, 600, delta=0.01)  # the day total counts it once
+
+    def test_changing_tags_during_a_run(self):
+        a = self.app
+        a.set_tags(["tag-study"])
+        self.click("b_toggle")
+        self.tick(20)
+        a.set_tags(["tag-quran"])   # under a minute in: the run is just re-tagged
+        self.tick(600)
+        a.set_tags(["tag-quran", "tag-book"])  # later: a new row starts, so each row's tags are true
+        self.tick(300)
+        a.toggle()                  # pause: changing tags while paused also starts a new row
+        a.set_tags([])
+        a.toggle()
+        self.tick(120)
+        self.click("b_reset")
+        # (rows are ordered by wall-clock start time, which the fake clock doesn't move)
+        self.assertCountEqual(self.sessions(), [("timer", 620, ["tag-quran"]),
+                                                ("timer", 300, ["tag-quran", "tag-book"]),
+                                                ("timer", 120, [])])
+        self.assertAlmostEqual(a.log.today, 1040, delta=0.01)
+
+    def test_stopwatch_time_is_added_with_tags(self):
+        a = self.app
+        self.key("t")
+        a.set_tags(["tag-research-paper"])
+        self.click("b_toggle")
+        self.tick(900)
+        self.click("b_toggle")
+        self.click("b_add")
+        self.assertEqual(self.sessions(), [("stopwatch", 900, ["tag-research-paper"])])
+
+    def test_new_tag_rename_recolour_move_delete(self):
+        a = self.app
+        self.key("g")
+        p = a.tag_picker
+        p.top.focus_force()
+        p.entry.focus_force()
+        self.pump()
+        p.entry.insert(0, "  Arabic ")
+        p.entry.event_generate("<Return>")
+        self.pump()
+        arabic = a.store.find_tag("Arabic")
+        self.assertIsNotNone(arabic)
+        self.assertEqual(a.tags_sel, [arabic["id"]])  # a new tag is chosen right away
+        self.assertEqual(p.entry.get(), "")
+        self.assertIn(arabic["id"], p.rows)
+        p.entry.insert(0, "quran")                    # an existing name: chosen, not duplicated
+        p.entry.event_generate("<Return>")
+        self.pump()
+        self.assertEqual(len(a.tag_list), 6)
+        self.assertEqual(a.tags_sel, ["tag-quran", arabic["id"]])
+        # the "..." menu
+        popups = []
+        orig = tk.Menu.tk_popup
+        tk.Menu.tk_popup = lambda m, x, y, entry="": popups.append(m)
+        try:
+            c = p.c
+            c.event_generate("<Motion>", x=a.s(p.W / 2), y=a.s(p.HEAD + 5 * p.ROW + p.ROW / 2))
+            self.pump()
+            self.assertTrue(self.visible_in(c, f"p_more:{arabic['id']}"))  # shown on hover
+            self.click_in(c, f"p_more:{arabic['id']}")
+            m = p.tag_menu
+            labels = [m.entrycget(i, "label") if m.type(i) != "separator" else "-"
+                      for i in range(m.index("end") + 1)]
+            self.assertEqual(labels, ["Rename", "Colour", "Move up", "Move down", "-", "Delete..."])
+            self.assertEqual(m.entrycget(3, "state"), "disabled")  # it is last already
+            m.invoke(2)  # move up
+            self.pump()
+            self.assertEqual(a.tag_ids().index(arabic["id"]), 4)
+            self.assertEqual(a.tags_sel, ["tag-quran", arabic["id"]])
+            self.more(p, arabic["id"])
+            colours = p.tag_menu.nametowidget(p.tag_menu.entrycget(1, "menu"))
+            colours.invoke(2)  # lavender
+            self.pump()
+            self.assertEqual(a.store.tag(arabic["id"])["color"], db.TAG_COLORS[2])
+            self.more(p, arabic["id"])
+            p.tag_menu.invoke(0)  # rename inline
+            self.pump()
+            tid, e, _w = p.renaming
+            e.delete(0, "end")
+            e.insert(0, "Quran")  # taken
+            e.event_generate("<Return>")
+            self.pump()
+            self.assertEqual(p.hint_text, "that name is taken")
+            self.assertEqual(a.store.tag(arabic["id"])["name"], "Arabic")
+            p.rename_start(arabic["id"])
+            self.pump()  # key events go to the focused box: let the focus move first
+            p.renaming[1].delete(0, "end")
+            p.renaming[1].insert(0, "Arabic grammar")
+            p.renaming[1].event_generate("<Return>")
+            self.pump()
+            self.assertEqual(a.store.tag(arabic["id"])["name"], "Arabic grammar")
+            self.assertEqual(a.tagline_text, "Quran  Arabic grammar")
+        finally:
+            tk.Menu.tk_popup = orig
+        # delete: asks first when the tag has time
+        self.click("b_toggle")
+        self.tick(300)
+        self.click("b_reset")
+        p = a.tag_picker or (self.key("g") or a.tag_picker)
+        answers = []
+        p.delete(arabic["id"], confirm=lambda t, m: answers.append(m) or False)
+        self.assertIn("5m", answers[0])
+        self.assertIn(arabic["id"], a.tag_ids())  # said no
+        p.delete(arabic["id"], confirm=lambda t, m: True)
+        self.assertNotIn(arabic["id"], a.tag_ids())
+        self.assertEqual(a.tags_sel, ["tag-quran"])
+        self.assertEqual(self.sessions(), [("timer", 300, ["tag-quran"])])
+        p.delete("tag-book", confirm=lambda t, m: self.fail("no time: no question"))
+        self.assertNotIn("tag-book", a.tag_ids())
+
+    def more(self, p, tid):
+        """Hover a picker row (its "..." icon appears) and click the icon."""
+        y = self.app.s(p.HEAD + p.rows.index(tid) * p.ROW + p.ROW / 2)
+        p.c.event_generate("<Motion>", x=self.app.s(40), y=y)
+        self.pump()
+        self.click_in(p.c, f"p_more:{tid}")
+
+    def visible_in(self, c, tag):
+        return any(c.itemcget(i, "state") != "hidden" for i in c.find_withtag(tag))
+
+    def test_tag_line_hides_in_focus_mode_and_compact(self):
+        a = self.app
+        self.click("b_toggle")
+        a.pointer_inside = False
+        self.tick(1)
+        self.assertFalse(self.visible("b_tags"))
+        a.pointer_inside = True
+        self.tick(1)
+        self.assertTrue(self.visible("b_tags"))
+        self.key("g")
+        self.key("c")  # compact closes the picker; G does nothing there
+        self.assertIsNone(a.tag_picker)
+        self.key("g")
+        self.assertIsNone(a.tag_picker)
+
+    def seed_tagged(self):
+        H = 3600
+        st = self.app.store
+        for sid, day, secs, tags in (("1", "2026-12-20", 2 * H, ["tag-quran"]),
+                                     ("2", "2026-12-19", 3 * H, ["tag-deep-work", "tag-study"]),
+                                     ("3", "2026-12-01", 1 * H, ["tag-quran"]),
+                                     ("4", "2026-06-01", 0.5 * H, []),
+                                     ("5", "2025-03-01", 4 * H, ["tag-book"])):
+            st.save_session(sid, "timer", day, f"{day}T10:00:00", f"{day}T11:00:00", secs, 1500, tags=tags)
+        self.app.log.days.update(st.day_totals())
+
+    def test_tracker_by_tag_and_filter(self):
+        import datetime as dt
+        a = self.app
+        self.seed_tagged()
+        t = self.open_tracker_by_click()
+        self.assertEqual([k for k, _r in t.row_boxes],
+                         ["tag-quran", "tag-deep-work", "tag-study", timer_app.UNTAGGED_KEY])
+        self.assertEqual(t.by_tag_text, "Quran 3h  Deep Work 3h  Study 3h  Untagged 30m")
+        quran = t.row_boxes[0][1]
+        self.assertAlmostEqual(quran["share"], 3 / 6.5)
+        self.assertEqual(quran["last7"], 2 * 3600)
+        self.assertEqual(t.header_text, "6.5 hours studied in the past year")
+        self.shot_tracker("16_tracker_by_tag")
+        # click a row: the heatmap shows only that tag, in its colour
+        self.click_in(t.c, "t_row:tag-quran")
+        self.assertEqual(t.tag_filter, "tag-quran")
+        self.assertEqual(t.header_text, "3.0 hours of Quran in the past year")
+        self.assertEqual(t.filter_label, "Quran")
+        self.assertEqual(t.cell_levels[dt.date(2026, 12, 19)], 0)
+        self.assertEqual(t.cell_levels[dt.date(2026, 12, 20)], 2)
+        self.assertIn("Active days: 2", t.stats_text)
+        self.shot_tracker("17_tracker_quran")
+        self.click_in(t.c, "t_row:tag-quran")  # again: everything
+        self.assertEqual(t.tag_filter, timer_app.ALL_TAGS)
+        self.assertEqual(t.cell_levels[dt.date(2026, 12, 19)], 2)
+        self.click_in(t.c, f"t_row:{timer_app.UNTAGGED_KEY}")
+        self.assertIsNone(t.tag_filter)
+        self.assertEqual(t.header_text, "0.5 hours of untagged in the past year")
+        # the filter menu
+        orig = tk.Menu.tk_popup
+        tk.Menu.tk_popup = lambda m, x, y, entry="": None
+        try:
+            self.click_in(t.c, "t_filter")
+            m = t.filter_menu
+            labels = [m.entrycget(i, "label") if m.type(i) != "separator" else "-"
+                      for i in range(m.index("end") + 1)]
+            self.assertEqual(labels, ["All tags", "-", "Quran", "Deep Work", "Research Paper", "Study", "Book",
+                                      "Untagged"])
+            m.invoke(6)  # Book: no time in the past year
+            self.assertEqual(t.header_text, "0.0 hours of Book in the past year")
+            t.set_view(2025)
+            self.assertEqual(t.header_text, "4.0 hours of Book in 2025")
+            self.assertEqual([k for k, _r in t.row_boxes], ["tag-book"])
+            m = None
+        finally:
+            tk.Menu.tk_popup = orig
+        # deleting the filtered tag goes back to all
+        a.delete_tag("tag-book")
+        self.assertEqual(t.tag_filter, timer_app.ALL_TAGS)
+        self.assertEqual(t.by_tag_text, "Untagged 4h")
+        # the window is tall enough for every row
+        self.assertGreaterEqual(t.c.winfo_reqheight(), max(b[3] for b in [t.c.bbox("all")]) - 2)
+
+    def test_tracker_by_tag_is_live_and_empty_hint(self):
+        a = self.app
+        self.key("s")
+        t = a.tracker
+        self.assertEqual(t.row_boxes, [])
+        self.assertEqual(t.by_tag_text, "")
+        a.set_tags(["tag-quran"])
+        self.click("b_toggle")
+        self.tick(600)
+        self.clock.t += 31
+        t.tick()  # the running session shows up (it is saved first)
+        self.pump()
+        self.assertEqual(t.by_tag_text, "Quran 10m")
+
+    def shot_picker(self, name):
+        if not SHOTS:
+            return
+        from PIL import ImageGrab
+        self.root.geometry("+600+300")
+        p = self.app.tag_picker
+        p._place()
+        for _ in range(5):
+            self.root.update()
+        self.root.after(250)
+        self.root.update()
+        x0 = min(p.top.winfo_rootx(), self.root.winfo_rootx())
+        box = (x0, self.root.winfo_rooty(), self.root.winfo_rootx() + self.root.winfo_width(),
+               max(self.root.winfo_rooty() + self.root.winfo_height(), p.top.winfo_rooty() + p.top.winfo_height()))
+        ImageGrab.grab(box, all_screens=True).save(os.path.join(SHOTS, name + ".png"))
+
     def test_chime_file(self):
         path = os.path.join(self.tmp, "c.wav")
         timer_app.make_chime(path)

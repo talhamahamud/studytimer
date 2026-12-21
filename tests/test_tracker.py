@@ -81,5 +81,37 @@ class TestSummary(unittest.TestCase):
         self.assertEqual(tr.fmt_hm(2 * H + 5 * 60), "2h 05m")
 
 
+class TestTagBreakdown(unittest.TestCase):
+    TAGS = [dict(id="q", name="Quran", color="#1"), dict(id="d", name="Deep Work", color="#2"),
+            dict(id="b", name="Book", color="#3")]
+
+    def test_sorted_with_untagged_last_and_shares(self):
+        today = D(2026, 12, 20)
+        tag_days = {"q": {"2026-12-20": 1 * H, "2026-12-01": 2 * H, "2025-01-01": 9 * H},
+                    "d": {"2026-12-19": 4 * H},
+                    "b": {"2026-12-18": 30},             # under a minute: not listed
+                    "gone": {"2026-12-20": 5 * H},       # a deleted tag: ignored
+                    None: {"2026-12-10": 1 * H}}
+        start, end = tr.past_year_range(today)
+        rows = tr.tag_breakdown(tag_days, self.TAGS, start, end, today, total=7 * H)
+        self.assertEqual([r["name"] for r in rows], ["Deep Work", "Quran", tr.UNTAGGED])
+        self.assertEqual([r["seconds"] for r in rows], [4 * H, 3 * H, 1 * H])
+        self.assertEqual([r["last7"] for r in rows], [4 * H, 1 * H, 0])
+        self.assertAlmostEqual(rows[0]["share"], 4 / 7)
+        self.assertIsNone(rows[2]["id"])
+        # a calendar year only counts that year
+        rows = tr.tag_breakdown(tag_days, self.TAGS, *tr.year_range(2025), today)
+        self.assertEqual([(r["name"], r["seconds"], r["share"]) for r in rows], [("Quran", 9 * H, 1.0)])
+
+    def test_overlapping_tags_and_empty(self):
+        today = D(2026, 12, 20)
+        both = {"2026-12-20": 2 * H}
+        rows = tr.tag_breakdown({"q": both, "d": both}, self.TAGS, *tr.past_year_range(today), today,
+                                total=2 * H)
+        self.assertEqual([r["share"] for r in rows], [1.0, 1.0])  # one session with 2 tags counts for both
+        self.assertEqual(tr.tag_breakdown({}, self.TAGS, *tr.past_year_range(today), today), [])
+        self.assertEqual(tr.range_seconds({"2026-12-20": 5, "bad": 3}, today, today), 5)
+
+
 if __name__ == "__main__":
     unittest.main()

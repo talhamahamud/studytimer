@@ -8,7 +8,7 @@ Mouse
   wheel over the ring ...... timer -/+ 1 min  (Ctrl = 5 min)
   wheel over the top bar ... window transparency
 Keys
-  Space start/pause   R reset   L lap / +1 min   T switch tab
+  Space start/pause   R reset   L lap / +1 min   T switch tab   G tags   S study tracker
   C compact mode      P pin on top   Up/Down -/+ 1 min   Esc back   Ctrl+Q quit
 """
 import ctypes
@@ -75,6 +75,11 @@ SS = 3  # supersampling for smooth (anti-aliased) shapes
 ICON_RESET = "\ue72c"
 ICON_FLAG, ICON_CLOSE, ICON_PIN = "\ue7c1", "\ue8bb", "\ue718"
 ICON_MINI, ICON_EXPAND, ICON_CLOUD = "\ue73f", "\ue740", "\ue753"
+ICON_CHECK, ICON_MORE, ICON_ADD = "\ue73e", "\ue712", "\ue710"
+TAG_Y = 52           # the tag line, between the top bar and the ring
+TAG_COLOR_NAMES = dict(zip(db.TAG_COLORS, ["Mint", "Sky", "Lavender", "Pink", "Gold", "Peach",
+                                           "Lime", "Teal", "Coral", "Silver"]))
+UNTAGGED_COLOR = "#9aa3bf"
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -332,6 +337,13 @@ class App:
         self._timer_session = None  # the timer run being recorded (saved every 30 s)
         self._last_flush = clock()
         self.sw_added = 0.0         # stopwatch time already added to today
+        # tags: what the time being worked now is for (several at once are allowed)
+        self.tag_picker = None
+        self.tag_list = []
+        self._reload_tags()
+        self.tags_sel = [t for t in cfg.get("tags", []) if t in self.tag_ids()] \
+            if isinstance(cfg.get("tags"), list) else []
+        self._tagline_key = None
         self.backup_dir = cfg.get("backup_dir") or None
         self.sync_status = None     # result of the last backup (dict from db.sync_backup)
         self._sync_lock = threading.Lock()
@@ -357,6 +369,8 @@ class App:
         self._dragging = False
         self._flash_msg = None
         self._ring_key = {}
+        self._digit_cells = {}      # holder item -> [one text item per character]
+        self._cell_cache = {}
         self._loop_job = None
 
         self.scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
@@ -478,6 +492,7 @@ class App:
             for kind in ("play", "pause", "check"):
                 self.im_pri[m, kind] = (P(img_button(s(50), g, kind, ON_ACCENT)),
                                         P(img_button(s(50), g, kind, ON_ACCENT, lighten=0.15)))
+        self.im_tag_hit = P(Image.new("RGBA", (s(204), s(20)), (0, 0, 0, 0)))
         self.im_icon_xs_n = P(Image.new("RGBA", (s(18), s(18)), (0, 0, 0, 0)))
         self.im_icon_xs_h = P(img_circle(s(18), SURFACE_HI))
         rp = ring_pad(s(RING_W))
@@ -566,11 +581,19 @@ class App:
         self.cloud_text = self._add_button(c, "b_cloud", s(FULL_W - 84), s(25), ic, self.open_backup_menu,
                                            "g_top", ICON_CLOUD, self.font_icon_s, FAINT)
 
+        # tag line: "+ tag", or the chosen tags with their colour dots; click to pick tags
+        c.create_image(s(CX), s(TAG_Y), image=self.im_tag_hit, tags=("b_tags", "btn", "g_tags"))
+        self._buttons["b_tags"] = dict(canvas=c, img=None, imgs=None, text=None, hover=False,
+                                       command=self.open_tag_picker)
+        c.tag_bind("b_tags", "<Enter>", lambda e: self._tagline_hover(True))
+        c.tag_bind("b_tags", "<Leave>", lambda e: self._tagline_hover(False))
+
         # ring + digits
         self.ring_item = c.create_image(s(CX), s(CY), image=self.im_ring)
-        self.dig_main = c.create_text(0, 0, text="", fill=TEXT, anchor="sw",
-                                      tags=("digits", "btn"))
-        self.dig_suf = c.create_text(0, 0, text="", fill=MUTED, anchor="sw", tags=("digits", "btn"))
+        # the shown digits are one item per character (see _place_digits); these two only hold
+        # the current text and stay hidden
+        self.dig_main = c.create_text(0, 0, text="", state="hidden")
+        self.dig_suf = c.create_text(0, 0, text="", state="hidden")
         self._buttons["digits"] = dict(canvas=c, img=None, imgs=None, text=None, hover=False,
                                        command=self.edit_start)
         c.tag_bind("digits", "<Enter>", lambda e: c.configure(
@@ -616,8 +639,8 @@ class App:
         c = self.mini = tk.Canvas(self.root, width=s(MINI_W), height=s(MINI_H), bd=0,
                                   highlightthickness=0, bg=BG_TOP)
         self.mini_bg = c.create_image(0, 0, anchor="nw", image=self.bg_mini[self.mode])
-        self.mini_main = c.create_text(0, 0, text="", fill=TEXT, anchor="sw")
-        self.mini_suf = c.create_text(0, 0, text="", fill=MUTED, anchor="sw")
+        self.mini_main = c.create_text(0, 0, text="", state="hidden")
+        self.mini_suf = c.create_text(0, 0, text="", state="hidden")
         # small "expand" icon in the corner, only visible while the mouse is over the pill
         self._add_button(c, "m_expand", s(MINI_W - 11), s(11), (self.im_icon_xs_n, self.im_icon_xs_h),
                          self.toggle_compact, "g_mini", ICON_EXPAND, self.font_icon_xs, MUTED)
@@ -642,8 +665,10 @@ class App:
         self.root.focus_force()
         if self.editing:
             self.edit_commit()
-        self._press = (e.x_root, e.y_root, *self._win_pos(),
-                       self._tag_under_pointer(e.widget))
+        tag = self._tag_under_pointer(e.widget)
+        if self.tag_picker and tag != "b_tags":
+            self.tag_picker.close()  # clicking the main window closes the tag picker
+        self._press = (e.x_root, e.y_root, *self._win_pos(), tag)
         self._dragging = False
 
     def _on_motion(self, e):
@@ -707,6 +732,7 @@ class App:
                         ("<p>", self.toggle_pin), ("<P>", self.toggle_pin),
                         ("<a>", self.add_stopwatch), ("<A>", self.add_stopwatch),
                         ("<s>", self.open_tracker), ("<S>", self.open_tracker),
+                        ("<g>", self.open_tag_picker), ("<G>", self.open_tag_picker),
                         ("<Up>", lambda: self.arrow(60)), ("<Down>", lambda: self.arrow(-60)),
                         ("<Return>", self.edit_start), ("<Escape>", self.escape)):
             r.bind(seq, key(fn))
@@ -781,6 +807,8 @@ class App:
 
     def toggle_compact(self):
         self.edit_cancel()
+        if self.tag_picker:
+            self.tag_picker.close()
         x, y = self._win_pos()
         self.compact = not self.compact
         (self.full if self.compact else self.mini).pack_forget()
@@ -904,16 +932,45 @@ class App:
     def _tab_center(mode):
         return SEG_X + SEG_W / 4 + (SEG_W / 2 if mode == "stopwatch" else 0)
 
-    def _place_digits(self, c, main_item, suf_item, x, baseline, align, main, suffix, fonts, max_w):
+    def _cell_w(self, font, ch):
+        """Width of one character cell. Every digit gets the widest digit's width (tabular
+        figures), so the time never shifts sideways when a narrow "1" comes or goes."""
+        key = (str(font), ch.isdigit() or ch)
+        w = self._cell_cache.get(key)
+        if w is None:
+            w = self._cell_cache[key] = (max(font.measure(d) for d in "0123456789") if ch.isdigit()
+                                         else font.measure(ch))
+        return w
+
+    def _place_digits(self, c, main_item, suf_item, x, baseline, align, main, suffix, fonts, max_w,
+                      color=TEXT, tags=("digits", "btn")):
+        """Draw the time as one canvas item per character, each centred in a fixed-width cell.
+        The size and position depend only on the shape of the text (e.g. "00:00.00"), not on
+        its digits, so the time stays perfectly still while it counts (the stopwatch changes
+        30 times a second)."""
+        cells = lambda fm, fs: ([(ch, fm, self._cell_w(fm, ch)) for ch in main]
+                                + [(ch, fs, self._cell_w(fs, ch)) for ch in suffix])
         for fm, fs in fonts:
-            w = fm.measure(main) + (fs.measure(suffix) if suffix else 0)
+            layout = cells(fm, fs)
+            w = sum(cw for _ch, _f, cw in layout)
             if w <= max_w:
                 break
+        self._set_text(c, main_item, text=main)   # the hidden holders keep the plain text
+        self._set_text(c, suf_item, text=suffix)
+        pool = self._digit_cells.setdefault(main_item, [])
+        if len(pool) < len(layout):
+            while len(pool) < len(layout):
+                pool.append(c.create_text(0, 0, text="", anchor="s", tags=tags))
+            self._group_state.pop((str(c), tags[0]), None)  # new items: apply visibility again
         x0 = x - w / 2 if align == "center" else x
-        self._set_text(c, main_item, text=main, font=fm)
-        self._set_text(c, suf_item, text=suffix, font=fs)
-        c.coords(main_item, x0, baseline + fm.metrics("descent"))
-        c.coords(suf_item, x0 + fm.measure(main), baseline + fs.metrics("descent"))
+        for i, item in enumerate(pool):
+            if i >= len(layout):
+                self._set_text(c, item, text="")
+                continue
+            ch, f, cw = layout[i]
+            self._set_text(c, item, text=ch, font=f, fill=color if i < len(main) else MUTED)
+            c.coords(item, round(x0 + cw / 2), baseline + f.metrics("descent"))
+            x0 += cw
 
     def _ring(self, which, photo, d, width, progress, color, glow):
         key = (round(progress * 1440), color, round(glow, 2))
@@ -1024,6 +1081,8 @@ class App:
         self._set_text(c, self.line, text=line, fill=DONE if finished else MUTED)
 
         chrome = self.pointer_inside or not running or editing
+        self._render_tagline()
+        self._show(c, "g_tags", chrome)
         self._show(c, "g_top", chrome)
         self._show(c, self.tab_dot, other_running and chrome)
         self._show(c, "g_ctrl", chrome)
@@ -1044,15 +1103,67 @@ class App:
         else:
             self._set_text(c, self.third_text, text=ICON_FLAG, font=self.font_icon_m)
 
+    def _render_tagline(self):
+        """Redraw the tag line only when the chosen tags (or their names/colours) change."""
+        sel = self.selected_tags()
+        key = tuple((t["id"], t["name"], t["color"]) for t in sel)
+        if key == self._tagline_key:
+            return
+        self._tagline_key = key
+        c, s = self.full, self.s
+        c.delete("tagline")
+        hover = self._buttons["b_tags"]["hover"]
+        tags = ("b_tags", "btn", "g_tags", "tagline")
+        if not sel:
+            self.tagline_text = "+ tag"
+            c.create_text(s(CX), s(TAG_Y), text="+ tag", font=self.font_sub,
+                          fill=ACCENT[self.mode] if hover else FAINT, tags=tags + ("tagname",))
+        else:
+            r, gap, sep = s(3), s(5), s(11)
+            max_w = s(196)
+            names = [t["name"] for t in sel]
+            width = lambda parts, more: (sum(2 * r + gap + self.font_sub.measure(n) for n in parts)
+                                         + sep * (len(parts) - 1)
+                                         + (sep + self.font_sub.measure(more) if more else 0))
+            k = len(sel)
+            while k > 1 and width(names[:k], f"+{len(sel) - k}" if k < len(sel) else "") > max_w:
+                k -= 1
+            more = f"+{len(sel) - k}" if k < len(sel) else ""
+            shown = sel[:k]
+            if width(names[:k], more) > max_w:  # one very long name: cut it
+                n = names[0]
+                while len(n) > 1 and width([n + "\u2026"], more) > max_w:
+                    n = n[:-1]
+                names[0] = n + "\u2026"
+            x = s(CX) - width(names[:k], more) / 2
+            col = TEXT if hover else mix(MUTED, TEXT, 0.3)
+            for t, n in zip(shown, names):
+                c.create_oval(x, s(TAG_Y) - r, x + 2 * r, s(TAG_Y) + r, fill=t["color"], outline="", tags=tags)
+                x += 2 * r + gap
+                c.create_text(x, s(TAG_Y), text=n, font=self.font_sub, fill=col, anchor="w",
+                              tags=tags + ("tagname",))
+                x += self.font_sub.measure(n) + sep
+            if more:
+                c.create_text(x, s(TAG_Y), text=more, font=self.font_sub, fill=MUTED, anchor="w",
+                              tags=tags + ("tagname",))
+            self.tagline_text = "  ".join(names[:k]) + (f"  {more}" if more else "")
+        self._group_state.pop((str(c), "g_tags"), None)  # new items: apply visibility again
+
+    def _tagline_hover(self, on):
+        c = self.full
+        self._buttons["b_tags"]["hover"] = on
+        c.configure(cursor="hand2" if on else "")
+        col = (ACCENT[self.mode] if on else FAINT) if not self.tags_sel else (TEXT if on else mix(MUTED, TEXT, 0.3))
+        c.itemconfigure("tagname", fill=col)
+
     def _render_mini(self):
         c, s = self.mini, self.s
         prog, color, main, suf, sub, running, glow = self._view_state()
         finished = self.mode == "timer" and self.timer.state == FINISHED
         # just the time: bright while running, softer when paused, peach when time is up
         col = DONE if finished else (TEXT if running else mix(MUTED, TEXT, 0.35))
-        self._set_text(c, self.mini_main, fill=col)
         self._place_digits(c, self.mini_main, self.mini_suf, s(MINI_W / 2), s(MINI_H / 2) + s(10),
-                           "center", main, suf, [self.mini_digit], s(124))
+                           "center", main, suf, [self.mini_digit], s(124), color=col, tags=("mini_digits",))
         self._show(c, "g_mini", self.pointer_inside)
 
     def _update_pointer(self):
@@ -1131,6 +1242,7 @@ class App:
                     self._flush_session()
                 ses = self._timer_session = dict(
                     id=db.new_id(), day=day, seconds=0.0, planned=float(self.timer.base),
+                    tags=list(self.tags_sel),
                     started_at=(datetime.datetime.now() - datetime.timedelta(seconds=delta))
                     .isoformat(timespec="seconds"))
             ses["seconds"] += delta
@@ -1150,7 +1262,7 @@ class App:
             ses["dirty"] = False
             try:
                 self.store.save_session(ses["id"], "timer", ses["day"], ses["started_at"], db.now_iso(),
-                                        ses["seconds"], ses["planned"])
+                                        ses["seconds"], ses["planned"], tags=ses["tags"])
             except Exception:
                 ses["dirty"] = True  # try again next time
             self._request_sync(force=force_sync)
@@ -1171,7 +1283,7 @@ class App:
         try:
             self.store.save_session(db.new_id(), "stopwatch", self.log._today(),
                                     (now - datetime.timedelta(seconds=extra)).isoformat(timespec="seconds"),
-                                    now.isoformat(timespec="seconds"), extra, None)
+                                    now.isoformat(timespec="seconds"), extra, None, tags=list(self.tags_sel))
         except Exception:
             self.flash("could not save - try again", 2200)
             return
@@ -1179,6 +1291,102 @@ class App:
         self.sw_added = self.stopwatch.elapsed
         self._request_sync(force=True)
         self.flash(f"added {split_stopwatch(extra)[0]} to today", 1800)
+
+    # ------------------------------------------------------------------ tags
+    def _reload_tags(self):
+        self.tag_list = self.store.tags()
+        self._tagline_key = None
+
+    def tag_ids(self):
+        return [t["id"] for t in self.tag_list]
+
+    def selected_tags(self):
+        by_id = {t["id"]: t for t in self.tag_list}
+        return [by_id[i] for i in self.tags_sel if i in by_id]
+
+    def set_tags(self, ids):
+        """Choose the tags for the time worked from now on (any number, in picker order).
+        A running timer run that already has a minute or more is ended and a new row starts,
+        so each row's tags stay true; under a minute, the run is simply re-tagged."""
+        order = self.tag_ids()
+        ids = sorted(dict.fromkeys(i for i in ids if i in order), key=order.index)
+        if ids == self.tags_sel:
+            return
+        self.tags_sel = ids
+        ses = self._timer_session
+        if ses and set(ses["tags"]) != set(ids):
+            if ses["seconds"] < 60:
+                ses["tags"] = list(ids)
+                ses["dirty"] = True
+                self._flush_session()
+            else:
+                self._end_timer_session()
+        self._tagline_key = None
+        self._save_settings()
+        self._tags_changed()
+
+    def toggle_tag(self, tid):
+        self.set_tags([t for t in self.tags_sel if t != tid] if tid in self.tags_sel
+                      else self.tags_sel + [tid])
+
+    def create_tag(self, name, select=True):
+        """Add a tag (or find the one with that name) and choose it. Returns the tag or None."""
+        t = self.store.add_tag(name)
+        if t is None:
+            return None
+        self._reload_tags()
+        if select and t["id"] not in self.tags_sel:
+            self.set_tags(self.tags_sel + [t["id"]])
+        self._tags_changed(sync=True)
+        return t
+
+    def rename_tag(self, tid, name):
+        ok = self.store.rename_tag(tid, name)
+        if ok:
+            self._reload_tags()
+            self._tags_changed(sync=True)
+        return ok
+
+    def recolor_tag(self, tid, color):
+        self.store.set_tag_color(tid, color)
+        self._reload_tags()
+        self._tags_changed(sync=True)
+
+    def move_tag(self, tid, step):
+        self.store.move_tag(tid, step)
+        self._reload_tags()
+        self.tags_sel = sorted(self.tags_sel, key=self.tag_ids().index)
+        self._tags_changed(sync=True)
+
+    def delete_tag(self, tid):
+        self._flush_session()
+        self.store.delete_tag(tid)
+        ses = self._timer_session
+        if ses and tid in ses["tags"]:
+            ses["tags"].remove(tid)
+        self._reload_tags()
+        if tid in self.tags_sel:
+            self.tags_sel = [t for t in self.tags_sel if t != tid]
+            self._save_settings()
+        self._tags_changed(sync=True)
+
+    def _tags_changed(self, sync=False):
+        if sync:
+            self._request_sync(force=True)
+        if self.tag_picker:
+            self.tag_picker.draw()
+        if self.tracker:
+            self.tracker.redraw()
+        self.render()
+
+    def open_tag_picker(self):
+        """Open (or close, if open) the tag picker."""
+        if self.compact:
+            return
+        if self.tag_picker:
+            self.tag_picker.close()
+        else:
+            self.tag_picker = TagPicker(self)
 
     # ------------------------------------------------------------------ backup copy
     def _request_sync(self, force=False):
@@ -1214,6 +1422,8 @@ class App:
         self.sync_status = result
         if result["mode"] == "restored":
             self.log = DailyLog(self.store.day_totals(), self.log._today)
+            self._reload_tags()
+            self.tags_sel = [t for t in self.tags_sel if t in self.tag_ids()]
             self.flash("data restored from backup", 2600)
 
     def set_backup_dir(self, folder):
@@ -1295,7 +1505,7 @@ class App:
         x, y = self._win_pos()
         data = dict(x=x, y=y, mode=self.mode, duration=self.timer.base, pinned=self.pinned,
                     opacity=self.opacity, tray_hint_shown=getattr(self, "tray_hint_shown", False),
-                    backup_dir=self.backup_dir)
+                    backup_dir=self.backup_dir, tags=self.tags_sel)
         try:
             with open(self.settings_path, "w", encoding="utf-8") as f:
                 json.dump(data, f)
@@ -1309,6 +1519,8 @@ class App:
             self.quit()
             return
         self.edit_cancel()
+        if self.tag_picker:
+            self.tag_picker.close()
         self._save_settings()
         self._flush_session(force_sync=True)
         self.root.withdraw()
@@ -1385,9 +1597,11 @@ class App:
                 self._on_sync(self._run_sync())  # final backup before exiting
             except Exception:
                 pass
-        self.store.close()
         if self.tracker:
             self.tracker.close()
+        if self.tag_picker:
+            self.tag_picker.close()
+        self.store.close()
         self._stop_chime()
         if self._loop_job:
             self.root.after_cancel(self._loop_job)
@@ -1405,6 +1619,35 @@ TRACK_FUTURE = "#131726"
 # 0 none, 1 <2h, 2 2-4h, 3 4-6h, 4 6-8h, 5 8h+ (max): mint shades, deep to near-white
 LEVEL_COLORS = [TRACK_EMPTY, "#174a3b", "#1f7d5f", "#36b888", MINT, "#d6fbe9"]
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+ALL_TAGS = "all"     # tracker filter: every session
+UNTAGGED_KEY = "__untagged__"
+
+
+def tag_level_colors(color):
+    """Heatmap shades for one tag, built like LEVEL_COLORS: deep to near-white."""
+    return [TRACK_EMPTY] + [mix(TRACK_EMPTY, color, t) for t in (0.3, 0.55, 0.8)] + \
+           [color, mix(color, "#ffffff", 0.7)]
+
+
+def fit_text(font, text, max_px):
+    """text, cut with an ellipsis so it is at most max_px wide."""
+    if font.measure(text) <= max_px:
+        return text
+    while len(text) > 1 and font.measure(text + "\u2026") > max_px:
+        text = text[:-1]
+    return text + "\u2026"
+
+
+def place_beside(root, anchor_xy, anchor_w, w, h, gap):
+    """Geometry for a w x h window next to the main window (left of it if there is room)."""
+    mx, my = anchor_xy
+    vx, vy, vw, vh = virtual_screen(root)
+    x = mx - w - gap
+    if x < vx:
+        x = mx + anchor_w + gap
+    x = int(min(max(x, vx), vx + vw - w))
+    y = int(min(max(my, vy), vy + vh - h))
+    return f"{w}x{h}+{x}+{y}"
 
 
 def img_cells(w, h, rects, radius=2):
@@ -1427,6 +1670,8 @@ class TrackerWindow:
         self.app = app
         self.s = app.s
         self.view = "past"          # "past" = the past year, or a calendar year (int)
+        self.tag_filter = ALL_TAGS  # ALL_TAGS, a tag id, or None (untagged time only)
+        self.tag_rows = []          # the "By tag" rows drawn (dicts from tracker.tag_breakdown)
         self._last_refresh = 0.0
         self._press = None
         self._dragging = False
@@ -1452,6 +1697,8 @@ class TrackerWindow:
         self.c.bind("<ButtonRelease-1>", self._on_release)
         self.c.bind("<Motion>", self._on_hover)
         self.c.bind("<Leave>", lambda e: self._tooltip(None))
+        self.c.tag_bind("tbtn", "<Enter>", lambda e: self.c.configure(cursor="hand2"))
+        self.c.tag_bind("tbtn", "<Leave>", lambda e: self.c.configure(cursor=""))
         t.title("Study tracker")
         for key in ("<Escape>", "<s>", "<S>"):  # same keys as the main window: S toggles it
             t.bind(key, lambda e: self.close())
@@ -1475,18 +1722,35 @@ class TrackerWindow:
     def draw(self):
         app, s, c = self.app, self.s, self.c
         c.delete("all")
-        days = dict(app.log.days)   # live: includes the session that is running right now
+        app._flush_session()        # so the tag numbers include the run going on right now
+        tags = app.tag_list
+        tag_days = app.store.tag_day_totals()
+        all_days = dict(app.log.days)   # live: includes the session that is running right now
+        if self.tag_filter not in (ALL_TAGS, None) and self.tag_filter not in app.tag_ids():
+            self.tag_filter = ALL_TAGS  # that tag was deleted
+        filt = self.tag_filter
+        if filt == ALL_TAGS:
+            days, colors, fname = all_days, LEVEL_COLORS, None
+        else:
+            tag = next((t for t in tags if t["id"] == filt), None)
+            days = dict(tag_days.get(filt, {}))
+            colors = tag_level_colors(tag["color"] if tag else UNTAGGED_COLOR)
+            fname = tag["name"] if tag else tr.UNTAGGED.lower()
         data = tr.by_date(days)
         today = self.today()
         start, end = self._range()
         months = tr.layout(start, end)
         info = tr.summary(days, start, end, today)
+        self.tag_rows = rows = tr.tag_breakdown(tag_days, tags, start, end, today,
+                                                total=tr.range_seconds(all_days, start, end))
 
         pitch = self.CELL + self.GAP
         ncols = sum(len(cols) for _y, _m, cols in months)
         grid_w = ncols * pitch - self.GAP + (len(months) - 1) * self.MGAP
         W = max(560, int(self.PAD * 2 + grid_w))
-        H = 226
+        RY = 236                    # top of the "By tag" section
+        hint = not any(r["id"] for r in rows)  # no tagged time yet: one line explaining tags
+        H = RY + 26 + (len(rows) + hint) * self.ROW + 10
         self.W, self.H = W, H
         c.configure(width=s(W), height=s(H))
         self._bg = ImageTk.PhotoImage(img_background(s(W), s(H), GLOW["timer"], (s(W * 0.3), s(40)), s(180), 0.06),
@@ -1500,9 +1764,11 @@ class TrackerWindow:
         c.create_text(x, s(30), text=num, font=self.f_big, fill=TEXT, anchor="w", tags=("header",))
         x += self.f_big.measure(num) + s(8)
         span = "in the past year" if self.view == "past" else f"in {self.view}"
-        c.create_text(x, s(32), text=f"hours studied {span}", font=self.f_text, fill=MUTED, anchor="w",
+        what = f"hours of {fname}" if fname else "hours studied"
+        what = fit_text(self.f_text, what, s(W - 300) - x)
+        c.create_text(x, s(32), text=f"{what} {span}", font=self.f_text, fill=MUTED, anchor="w",
                       tags=("header",))
-        self.header_text = f"{num} hours studied {span}"
+        self.header_text = f"{num} {what} {span}"
 
         # stats line
         best = info["best_day"]
@@ -1528,6 +1794,23 @@ class TrackerWindow:
         sel = c.create_image(s(bx), s(30), image=self._sel_img, tags=("t_view", "tbtn"))
         c.create_text(s(bx), s(30), text=label, font=self.f_small, fill=TEXT, tags=("t_view", "tbtn"))
         self._hover_swap("t_view", sel, self._sel_img, self._sel_img_h)
+        # tag filter: "All tags", or one tag (its dot in front)
+        flabel = fit_text(self.f_small, fname.capitalize() if filt is None else (fname or "All tags"), s(110))
+        flabel += "  \u25be"
+        dot = 0 if filt == ALL_TAGS else 12
+        fw = self.f_small.measure(flabel) / self.app.scale + 22 + dot
+        self._flt_img = ImageTk.PhotoImage(img_pill(s(fw), s(24), SURFACE), master=app.root)
+        self._flt_img_h = ImageTk.PhotoImage(img_pill(s(fw), s(24), SURFACE_HI), master=app.root)
+        fx = bx - bw / 2 - 8 - fw / 2
+        flt = c.create_image(s(fx), s(30), image=self._flt_img, tags=("t_filter", "tbtn"))
+        c.create_text(s(fx + dot / 2), s(30), text=flabel, font=self.f_small, fill=TEXT,
+                      tags=("t_filter", "tbtn"))
+        if dot:
+            r, dx = 3, fx - fw / 2 + 12
+            c.create_oval(s(dx - r), s(30 - r), s(dx + r), s(30 + r), fill=colors[4], outline="",
+                          tags=("t_filter", "tbtn"))
+        self._hover_swap("t_filter", flt, self._flt_img, self._flt_img_h)
+        self.filter_label = flabel[:-3]
         self._x_n = ImageTk.PhotoImage(Image.new("RGBA", (s(22), s(22)), (0, 0, 0, 0)), master=app.root)
         self._x_h = ImageTk.PhotoImage(img_circle(s(22), SURFACE_HI), master=app.root)
         xb = c.create_image(s(W - 20), s(30), image=self._x_n, tags=("t_close", "tbtn"))
@@ -1548,7 +1831,7 @@ class TrackerWindow:
                         lvl, col_ = None, TRACK_FUTURE
                     else:
                         lvl = tr.level(secs)
-                        col_ = LEVEL_COLORS[lvl]
+                        col_ = colors[lvl]
                     r = tr.row_of(d)
                     cx0, cy0 = x, r * pitch
                     rects.append((cx0, cy0, cx0 + self.CELL, cy0 + self.CELL, col_))
@@ -1582,13 +1865,99 @@ class TrackerWindow:
         self._legend = ImageTk.PhotoImage(img_cells(
             s((self.CELL + 3) * 6), s(self.CELL),
             [((r[0] - lx0) * app.scale, 0, (r[0] - lx0 + self.CELL) * app.scale, self.CELL * app.scale,
-              LEVEL_COLORS[r[2]]) for r in lrects], radius=2 * app.scale), master=app.root)
+              colors[r[2]]) for r in lrects], radius=2 * app.scale), master=app.root)
         c.create_image(s(lx0), s(ly - self.CELL / 2), anchor="nw", image=self._legend)
         self.legend = [(s(r[0]), s(r[1]), s(r[0] + self.CELL), s(r[1] + self.CELL), r[2]) for r in lrects]
+
+        self._draw_by_tag(rows, tags, W, RY, filt)
 
         self.tip_bg = c.create_rectangle(0, 0, 0, 0, fill=SURFACE_HI, outline=BORDER, state="hidden")
         self.tip = c.create_text(0, 0, text="", font=self.f_small, fill=TEXT, state="hidden")
         self._last_refresh = self.app.clock()
+
+    ROW = 22
+
+    def _draw_by_tag(self, rows, tags, W, RY, filt):
+        """Horizontal bars: time per tag in the range, its share and the last 7 days.
+        Clicking a row shows only that tag in the heatmap (click again for all)."""
+        app, s, c = self.app, self.s, self.c
+        P, ROW = self.PAD, self.ROW
+        c.create_line(s(P), s(RY - 8), s(W - P), s(RY - 8), fill=BORDER)
+        c.create_text(s(P), s(RY + 6), text="By tag", font=self.f_bold, fill=TEXT, anchor="w")
+        x_time, x_share, x_week = W - P - 112, W - P - 66, W - P
+        for x, label in ((x_time, "time"), (x_share, "share"), (x_week, "last 7 days")) if rows else ():
+            c.create_text(s(x), s(RY + 6), text=label, font=self.f_small, fill=FAINT, anchor="e")
+        if rows and app.store.multi_tagged_seconds() > 0:
+            x = s(P) + self.f_bold.measure("By tag") + s(10)
+            c.create_text(x, s(RY + 6), text="a session with several tags counts for each",
+                          font=self.f_small, fill=FAINT, anchor="w")
+        self.row_boxes = []
+        self.by_tag_text = ""
+        y_of = lambda i: RY + 26 + i * ROW + ROW / 2
+        if rows:
+            bx0, bx1 = P + 140, x_time - 64
+            top = max(r["seconds"] for r in rows)
+            bars = []
+            for i, r in enumerate(rows):
+                dim = filt != ALL_TAGS and filt != r["id"]
+                col = r["color"] or UNTAGGED_COLOR
+                length = max(6.0, (bx1 - bx0) * r["seconds"] / top)
+                bars.append((0, i * ROW, bx1 - bx0, i * ROW + 6, TRACK_EMPTY))  # the track first
+                bars.append((0, i * ROW, length, i * ROW + 6, mix(TRACK_EMPTY, col, 0.35) if dim else col))
+            self._bars = ImageTk.PhotoImage(img_cells(s(bx1 - bx0), s((len(rows) - 1) * ROW + 6), [
+                tuple(v * app.scale for v in b[:4]) + (b[4],) for b in bars], radius=3 * app.scale),
+                master=app.root)
+            c.create_image(s(bx0), s(y_of(0) - 3), anchor="nw", image=self._bars)
+            self._row_hit = ImageTk.PhotoImage(Image.new("RGBA", (s(W - 2 * P + 12), s(ROW)), (0, 0, 0, 0)),
+                                               master=app.root)
+            for i, r in enumerate(rows):
+                y = y_of(i)
+                key = UNTAGGED_KEY if r["id"] is None else r["id"]
+                chosen = filt == r["id"]
+                dim = filt != ALL_TAGS and not chosen
+                col = r["color"] or UNTAGGED_COLOR
+                tg = (f"t_row:{key}", "tbtn")
+                c.create_image(s(W / 2), s(y), image=self._row_hit, tags=tg)  # hit area: the whole row
+                c.create_oval(s(P), s(y - 3.5), s(P + 7), s(y + 3.5), outline="", tags=tg,
+                              fill=mix(BG_TOP, col, 0.4) if dim else col)
+                name = fit_text(self.f_text, r["name"], s(bx0 - P - 24))
+                c.create_text(s(P + 15), s(y), text=name, font=self.f_bold if chosen else self.f_text,
+                              fill=FAINT if dim else (TEXT if r["id"] else MUTED), anchor="w", tags=tg)
+                c.create_text(s(x_time), s(y), text=tr.fmt_hm(r["seconds"]), font=self.f_bold,
+                              fill=FAINT if dim else TEXT, anchor="e", tags=tg)
+                share = r["share"] * 100
+                c.create_text(s(x_share), s(y), text=f"{share:.0f}%" if share >= 1 else "<1%",
+                              font=self.f_small, fill=FAINT if dim else MUTED, anchor="e", tags=tg)
+                c.create_text(s(x_week), s(y), text=tr.fmt_hm(r["last7"]) if r["last7"] >= 60 else "-",
+                              font=self.f_small, fill=FAINT if dim else MUTED, anchor="e", tags=tg)
+                self.row_boxes.append((key, r))
+            self.by_tag_text = "  ".join(f"{r['name']} {tr.fmt_hm(r['seconds'])}" for r in rows)
+        if not any(r["id"] for r in rows):
+            c.create_text(s(P), s(y_of(len(rows))), font=self.f_small, fill=MUTED, anchor="w",
+                          text="Tag your sessions to see where your time goes: "
+                               "click \u201c+ tag\u201d above the timer, or press G.")
+
+    def redraw(self):
+        self.draw()
+        self._place_keep()
+
+    def set_filter(self, tag_filter):
+        self.tag_filter = tag_filter
+        self.redraw()
+
+    def open_filter_menu(self):
+        m = tk.Menu(self.top, tearoff=0)
+        m.add_command(label="All tags", command=lambda: self.set_filter(ALL_TAGS))
+        m.add_separator()
+        for t in self.app.tag_list:
+            m.add_command(label=t["name"], command=lambda i=t["id"]: self.set_filter(i))
+        m.add_command(label=tr.UNTAGGED, command=lambda: self.set_filter(None))
+        self.filter_menu = m
+        x, y = self.top.winfo_pointerxy()
+        try:
+            m.tk_popup(x, y)
+        finally:
+            m.grab_release()
 
     def _hover_swap(self, tag, item, normal, hover):
         c = self.c
@@ -1598,22 +1967,13 @@ class TrackerWindow:
     def _place(self):
         """Open next to the main window (left of it if there is room), on the same screen."""
         r, s = self.app.root, self.s
-        w, h = s(self.W), s(self.H)
-        mx, my = self.app._win_pos()
-        mw = r.winfo_width()
-        vx, vy, vw, vh = virtual_screen(r)
-        x = mx - w - s(12)
-        if x < vx:
-            x = mx + mw + s(12)
-        x = int(min(max(x, vx), vx + vw - w))
-        y = int(min(max(my, vy), vy + vh - h))
-        self.top.geometry(f"{w}x{h}+{x}+{y}")
+        self.top.geometry(place_beside(r, self.app._win_pos(), r.winfo_width(), s(self.W), s(self.H), s(12)))
 
     # -- interaction
     def _tag_at(self):
         for item in self.c.find_withtag("current"):
             for t in self.c.gettags(item):
-                if t in ("t_view", "t_close"):
+                if t in ("t_view", "t_close", "t_filter") or t.startswith("t_row:"):
                     return t
         return None
 
@@ -1636,8 +1996,18 @@ class TrackerWindow:
             self._dragging = False
             return
         tag = self._tag_at()
-        if tag and tag == press[4]:
-            self.close() if tag == "t_close" else self.open_view_menu()
+        if not tag or tag != press[4]:
+            return
+        if tag == "t_close":
+            self.close()
+        elif tag == "t_view":
+            self.open_view_menu()
+        elif tag == "t_filter":
+            self.open_filter_menu()
+        else:  # a "By tag" row: show only that tag, or everything again
+            key = tag.split(":", 1)[1]
+            tid = None if key == UNTAGGED_KEY else key
+            self.set_filter(ALL_TAGS if self.tag_filter == tid else tid)
 
     def open_view_menu(self):
         m = tk.Menu(self.top, tearoff=0)
@@ -1716,6 +2086,293 @@ class TrackerWindow:
             self.app.tracker = None
         try:
             self.top.destroy()
+        except tk.TclError:
+            pass
+
+
+# ----------------------------------------------------------------------------- tag picker
+class TagPicker:
+    """Small floating list of tags: click to choose one or more, type to add a new one,
+    "..." on a row to rename, recolour, move or delete it."""
+    W, HEAD, ROW, MAX_ROWS = 224, 46, 28, 10   # logical px
+
+    def __init__(self, app):
+        self.app = app
+        self.s = s = app.s
+        self.offset = 0             # first row shown (the list scrolls past MAX_ROWS)
+        self.renaming = None        # (tag id, Entry, canvas window) while renaming inline
+        self.message = None
+        self.rows = []              # tag ids, in the order shown
+        F = lambda fam, px: tkfont.Font(app.root, family=fam, size=-s(px))
+        self.f_title = F(app.f_text, 12)
+        self.f_text = F(app.f_small, 11.5)
+        self.f_bold = F(app.f_text, 11.5)
+        self.f_small = F(app.f_small, 10)
+        P = lambda im: ImageTk.PhotoImage(im, master=app.root)
+        self.im_row_n = P(Image.new("RGBA", (s(self.W - 12), s(self.ROW - 2)), (0, 0, 0, 0)))
+        self.im_row_h = P(img_pill(s(self.W - 12), s(self.ROW - 2), SURFACE))
+        self.im_x_n = P(Image.new("RGBA", (s(22), s(22)), (0, 0, 0, 0)))
+        self.im_x_h = P(img_circle(s(22), SURFACE_HI))
+
+        t = self.top = tk.Toplevel(app.root)
+        t.withdraw()
+        t.overrideredirect(True)
+        t.configure(bg=BG_TOP)
+        t.attributes("-topmost", True)
+        t.title("Tags")
+        self.c = tk.Canvas(t, bd=0, highlightthickness=0, bg=BG_TOP)
+        self.c.pack()
+        self.c.bind("<ButtonRelease-1>", self._on_release)
+        self.c.bind("<ButtonPress-1>", self._on_press)
+        self.c.bind("<MouseWheel>", self._on_wheel)
+        self._press = None
+        # the "new tag" box (stays the same widget across redraws)
+        self.entry = tk.Entry(self.c, font=self.f_text, bd=0, relief="flat", highlightthickness=0,
+                              bg=SURFACE, fg=TEXT, insertbackground=MINT,
+                              selectbackground=mix(SURFACE_HI, MINT, 0.35), selectforeground=TEXT)
+        self.entry.bind("<Return>", lambda e: (self.add_from_entry(), "break")[1])
+        self.entry.bind("<KP_Enter>", lambda e: (self.add_from_entry(), "break")[1])
+        self.entry.bind("<Escape>", lambda e: (self._entry_escape(), "break")[1])
+        t.bind("<Escape>", lambda e: self.close())
+        self.draw()
+        self._place()
+        self._placed = True
+        t.deiconify()
+        t.after(20, lambda: round_corners(int(t.wm_frame(), 16)))
+        t.focus_force()
+        self.entry.focus_set()
+
+    # -- drawing
+    def draw(self):
+        if self.renaming:
+            self.rename_cancel()
+        app, s, c = self.app, self.s, self.c
+        c.delete("all")
+        tags = app.tag_list
+        sel = set(app.tags_sel)
+        n = len(tags)
+        self.offset = min(max(0, self.offset), max(0, n - self.MAX_ROWS))
+        shown = tags[self.offset:self.offset + self.MAX_ROWS]
+        self.rows = [t["id"] for t in shown]
+        W = self.W
+        H = self.HEAD + max(1, len(shown)) * self.ROW + 50
+        self.H = H
+        c.configure(width=s(W), height=s(H))
+        self._bg = ImageTk.PhotoImage(img_background(s(W), s(H), GLOW["timer"], (s(W / 2), s(20)), s(120), 0.06),
+                                      master=app.root)
+        c.create_image(0, 0, anchor="nw", image=self._bg)
+
+        c.create_text(s(16), s(22), text="Tags", font=self.f_title, fill=TEXT, anchor="w")
+        hint = self.message or ("pick one or more" if not sel else f"{len(sel)} chosen")
+        self.hint_text = hint
+        c.create_text(s(16) + self.f_title.measure("Tags") + s(8), s(23), text=hint, font=self.f_small,
+                      fill=AMBER if self.message else FAINT, anchor="w")
+        xb = c.create_image(s(W - 18), s(22), image=self.im_x_n, tags=("p_close", "pbtn"))
+        c.create_text(s(W - 18), s(22), text=ICON_CLOSE, font=app.font_icon_s, fill=MUTED,
+                      tags=("p_close", "pbtn"))
+        self._hover(("p_close",), xb, self.im_x_n, self.im_x_h)
+        if sel:
+            c.create_text(s(W - 36), s(23), text="clear", font=self.f_small, fill=MUTED, anchor="e",
+                          tags=("p_clear", "pbtn"))
+
+        if not shown:
+            c.create_text(s(W / 2), s(self.HEAD + self.ROW / 2), text="no tags yet: type one below",
+                          font=self.f_small, fill=FAINT)
+        for i, t in enumerate(shown):
+            y = self.HEAD + i * self.ROW + self.ROW / 2
+            on = t["id"] in sel
+            row = f"p_row:{t['id']}"
+            more = f"p_more:{t['id']}"
+            bg = c.create_image(s(W / 2), s(y), image=self.im_row_n, tags=(row, "pbtn"))
+            c.create_oval(s(18), s(y - 4), s(26), s(y + 4), fill=t["color"], outline="", tags=(row, "pbtn"))
+            name = fit_text(self.f_text, t["name"], s(W - 100))
+            c.create_text(s(34), s(y), text=name, font=self.f_bold if on else self.f_text,
+                          fill=TEXT if on else MUTED, anchor="w", tags=(row, "pbtn"))
+            if on:
+                c.create_text(s(W - 46), s(y), text=ICON_CHECK, font=app.font_icon_s, fill=t["color"],
+                              tags=(row, "pbtn"))
+            mi = c.create_text(s(W - 20), s(y), text=ICON_MORE, font=app.font_icon_s, fill=FAINT,
+                               state="hidden", tags=(more, "pbtn"))
+            self._hover((row, more), bg, self.im_row_n, self.im_row_h, show=mi)
+        if n > self.MAX_ROWS:
+            c.create_text(s(W - 16), s(self.HEAD - 6), anchor="e", font=self.f_small, fill=FAINT,
+                          text=f"{self.offset + 1}-{self.offset + len(shown)} of {n}  \u00b7  scroll")
+
+        # new tag
+        y = H - 26
+        c.create_text(s(20), s(y), text=ICON_ADD, font=app.font_icon_s, fill=MINT)
+        c.create_window(s(34), s(y), window=self.entry, anchor="w", width=s(W - 50), height=s(24))
+        if getattr(self, "_placed", False):
+            self._resize()
+
+    def _hover(self, tags, item, normal, hover, show=None):
+        c = self.c
+
+        def on(_e):
+            c.itemconfigure(item, image=hover)
+            if show:
+                c.itemconfigure(show, state="normal")
+            c.configure(cursor="hand2")
+
+        def off(_e):
+            c.itemconfigure(item, image=normal)
+            if show:
+                c.itemconfigure(show, state="hidden")
+            c.configure(cursor="")
+        for t in tags:
+            c.tag_bind(t, "<Enter>", on)
+            c.tag_bind(t, "<Leave>", off)
+
+    def _place(self):
+        r, s = self.app.root, self.s
+        self.top.geometry(place_beside(r, self.app._win_pos(), r.winfo_width(), s(self.W), s(self.H), s(8)))
+
+    def _resize(self):
+        g = self.top.geometry()
+        pos = g[g.index("+"):] if "+" in g else ""
+        self.top.geometry(f"{self.s(self.W)}x{self.s(self.H)}{pos}")
+
+    # -- interaction
+    def _tag_at(self):
+        for item in self.c.find_withtag("current"):
+            for t in self.c.gettags(item):
+                if t.startswith("p_"):
+                    return t
+        return None
+
+    def _on_press(self, e):
+        if self.renaming and self._tag_at() != f"p_row:{self.renaming[0]}":
+            self.rename_commit()
+        self._press = self._tag_at()
+
+    def _on_release(self, e):
+        press, self._press = self._press, None
+        tag = self._tag_at()
+        if not tag or tag != press:
+            return
+        self.message = None
+        if tag == "p_close":
+            self.close()
+        elif tag == "p_clear":
+            self.app.set_tags([])
+        elif tag.startswith("p_row:"):
+            self.app.toggle_tag(tag.split(":", 1)[1])
+        elif tag.startswith("p_more:"):
+            self.open_tag_menu(tag.split(":", 1)[1])
+
+    def _on_wheel(self, e):
+        step = -1 if e.delta > 0 else 1
+        if len(self.app.tag_list) > self.MAX_ROWS:
+            self.offset += step
+            self.draw()
+
+    def _entry_escape(self):
+        if self.entry.get():
+            self.entry.delete(0, "end")
+        else:
+            self.close()
+
+    def add_from_entry(self):
+        name = self.entry.get()
+        if not db.clean_tag_name(name):
+            self.close()  # Enter on an empty box: done
+            return
+        self.entry.delete(0, "end")
+        t = self.app.create_tag(name)
+        if t:  # scroll so the new (or found) tag is visible
+            ids = self.app.tag_ids()
+            i = ids.index(t["id"])
+            if not (self.offset <= i < self.offset + self.MAX_ROWS):
+                self.offset = i - self.MAX_ROWS + 1
+            self.draw()
+
+    def open_tag_menu(self, tid):
+        tag = next((t for t in self.app.tag_list if t["id"] == tid), None)
+        if not tag:
+            return
+        m = tk.Menu(self.top, tearoff=0)
+        m.add_command(label="Rename", command=lambda: self.rename_start(tid))
+        colours = tk.Menu(m, tearoff=0)
+        self._color_var = tk.StringVar(self.top, value=tag["color"])
+        for col in db.TAG_COLORS:
+            colours.add_radiobutton(label=TAG_COLOR_NAMES[col], value=col, variable=self._color_var,
+                                    command=lambda col=col: self.app.recolor_tag(tid, col))
+        m.add_cascade(label="Colour", menu=colours)
+        ids = self.app.tag_ids()
+        m.add_command(label="Move up", command=lambda: self.app.move_tag(tid, -1),
+                      state="normal" if ids.index(tid) > 0 else "disabled")
+        m.add_command(label="Move down", command=lambda: self.app.move_tag(tid, 1),
+                      state="normal" if ids.index(tid) < len(ids) - 1 else "disabled")
+        m.add_separator()
+        m.add_command(label="Delete...", command=lambda: self.delete(tid))
+        self.tag_menu = m
+        x, y = self.top.winfo_pointerxy()
+        try:
+            m.tk_popup(x, y)
+        finally:
+            m.grab_release()
+
+    def delete(self, tid, confirm=None):
+        from tkinter import messagebox
+        tag = next((t for t in self.app.tag_list if t["id"] == tid), None)
+        if not tag:
+            return
+        secs = self.app.store.tag_seconds(tid)
+        if secs >= 60:
+            ask = confirm or (lambda title, msg: messagebox.askyesno(title, msg, parent=self.top))
+            if not ask("Delete tag", f"Delete \u201c{tag['name']}\u201d?\n\nIts {tr.fmt_hm(secs)} stay in your "
+                                     "daily totals, but no longer count for this tag."):
+                return
+        self.app.delete_tag(tid)
+
+    def rename_start(self, tid):
+        if tid not in self.rows:
+            return
+        s, c = self.s, self.c
+        tag = next(t for t in self.app.tag_list if t["id"] == tid)
+        y = self.HEAD + self.rows.index(tid) * self.ROW + self.ROW / 2
+        e = tk.Entry(c, font=self.f_bold, bd=0, relief="flat", highlightthickness=0, bg=SURFACE_HI, fg=TEXT,
+                     insertbackground=tag["color"], selectbackground=mix(SURFACE_HI, tag["color"], 0.35),
+                     selectforeground=TEXT)
+        e.insert(0, tag["name"])
+        e.select_range(0, "end")
+        win = c.create_window(s(32), s(y), window=e, anchor="w", width=s(self.W - 62), height=s(self.ROW - 6))
+        self.renaming = (tid, e, win)
+        e.bind("<Return>", lambda _e: (self.rename_commit(), "break")[1])
+        e.bind("<KP_Enter>", lambda _e: (self.rename_commit(), "break")[1])
+        e.bind("<Escape>", lambda _e: (self.rename_cancel(), "break")[1])
+        e.focus_force()
+
+    def rename_commit(self):
+        if not self.renaming:
+            return
+        tid, e, _w = self.renaming
+        name = e.get()
+        self.rename_cancel()
+        tag = next((t for t in self.app.tag_list if t["id"] == tid), None)
+        if tag and db.clean_tag_name(name) != tag["name"]:
+            if not self.app.rename_tag(tid, name):
+                self.message = "that name is taken" if db.clean_tag_name(name) else "a tag needs a name"
+                self.draw()
+
+    def rename_cancel(self):
+        if not self.renaming:
+            return
+        _tid, e, win = self.renaming
+        self.renaming = None
+        self.c.delete(win)
+        e.destroy()
+        self.entry.focus_set()
+
+    def close(self):
+        if self.app.tag_picker is self:
+            self.app.tag_picker = None
+        try:
+            self.top.destroy()
+        except tk.TclError:
+            pass
+        try:
+            self.app.root.focus_force()
         except tk.TclError:
             pass
 

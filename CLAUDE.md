@@ -12,14 +12,14 @@ Git repo: https://github.com/talhamahamud/studytimer (branch `main`, MIT license
 | File | What it is |
 |---|---|
 | `engine.py` | Timing logic only, no UI: `Countdown`, `Stopwatch`, `DailyLog`, formatting and `parse_duration`. Takes an injectable `clock`, so it can be tested without waiting in real time. |
-| `tracker.py` | Study-tracker maths, no UI: colour `level()`, the month-grouped `layout()`, streaks and `summary()`. |
-| `db.py` | SQLite database (`Store`) and the backup mirror (`sync_backup`). No UI. |
-| `timer_app.py` | The whole UI: the `App` class, Pillow image renderers, tray, single-instance logic and `main()`. |
+| `tracker.py` | Study-tracker maths, no UI: colour `level()`, the month-grouped `layout()`, streaks, `summary()` and the per-tag `tag_breakdown()`. |
+| `db.py` | SQLite database (`Store`, including tags) and the backup mirror (`sync_backup`). No UI. |
+| `timer_app.py` | The whole UI: the `App` class, `TrackerWindow`, `TagPicker`, Pillow image renderers, tray, single-instance logic and `main()`. |
 | `Study Timer.pyw` | Launcher used for running without a console and as the PyInstaller entry point. |
 | `icon.ico` | App icon (a mint ring on dark), made by `img_app_icon()`. |
 | `tests/test_engine.py` | Unit tests for `engine.py`. |
-| `tests/test_tracker.py` | Tests for `tracker.py` (levels, layout, ranges, streaks). |
-| `tests/test_db.py` | Database and backup-sync tests (drift, damaged backup, restore onto an empty main copy, missing folder). |
+| `tests/test_tracker.py` | Tests for `tracker.py` (levels, layout, ranges, streaks, tag breakdown). |
+| `tests/test_db.py` | Database and backup-sync tests (drift, damaged backup, restore onto an empty main copy, missing folder, tags, schema-1 backups). |
 | `tests/test_ui.py` | Drives the real Tk window: simulated clicks and keys, a fake clock, and optional screenshots. |
 | `requirements.txt` | `Pillow`, `pystray` (`pyinstaller` is needed only to build). |
 | `build/` | PyInstaller output. Generated, so it is safe to delete and rebuild. |
@@ -55,12 +55,22 @@ Git repo: https://github.com/talhamahamud/studytimer (branch `main`, MIT license
     - The row is written while the timer runs (`_flush_session` every 30 s) and finalised by `_end_timer_session`.
     - A run that crosses midnight is split into one row per day.
     - Each stopwatch "add to today" is its own row.
-  - Table `meta(key, value)` holds `schema_version`, `created_at` and `imported_history`.
+    - A run whose tags are changed after its first minute is ended there and a new row starts (see Tags), so one run can be several rows.
+  - Table `tags(id, name, color, position, created_at)` and `session_tags(id, session_id, tag_id)` (`id` = `"<session>:<tag>"`, so the backup mirror can key on the first column like every table).
+  - Table `meta(key, value)` holds `schema_version` (now `2`), `created_at`, `imported_history` and `tags_seeded`.
   - The old `history.json` was imported once as `imported` rows and renamed to `history.json.imported`.
+- **Tags** (the user asked for flexible tags like Quran, Deep Work, Research Paper, Study, Book, several at a time, with analysis per tag):
+  - The 5 examples are added once (`DEFAULT_TAGS`, fixed ids like `tag-quran`, so a restore can't duplicate them). Deleted ones don't come back.
+  - **Tag line** at `TAG_Y = 52`, between the top bar and the ring: faint "+ tag", or the chosen tags with colour dots ("Quran  Study  +2" when they don't fit). Group `g_tags`, hidden in focus mode like the top bar, not shown in compact mode. Redrawn only when `_tagline_key` changes.
+  - Clicking it or **G** opens the `TagPicker` popup (beside the main window): click rows to choose any number of tags, type in the box + Enter to add one (it is chosen at once; an existing name, any case, is reused), "clear", and a "…" on hover → Rename (inline Entry), Colour (`db.TAG_COLORS`, names in `TAG_COLOR_NAMES`), Move up/down, Delete (asks first if it has ≥1 min; its sessions stay, just without that tag). Esc, ×, the tag line, or any click on the main window closes it.
+  - `App.tags_sel` (saved as `tags` in settings) applies to time from now on: new timer rows and each stopwatch "add". `set_tags()` mid-run: under 1 min worked the run is re-tagged, otherwise `_end_timer_session()` and a new row starts.
+  - A session with several tags counts **in full for each** tag (shares can add up to >100%; the tracker says so when it happens). The day total still counts it once.
+  - **Tracker "By tag" section** under the heatmap: one row per tag with time in the range (biggest first, "Untagged" last): dot, name, bar, time, share of all study time, last 7 days. Clicking a row (or the "All tags ▾" pill) filters the heatmap/header/stats to that tag, drawn in shades of its colour (`tag_level_colors`). Data: `Store.tag_day_totals()`; `draw()` flushes the running session first so it is live.
 - **Backup copy:** the user picks a folder (meant for their Google Drive) with the **cloud icon** in the top bar. The file goes to `<folder>\StudyTimer\studytimer.db`, and the folder is saved as `backup_dir` in settings.
   - `db.sync_backup(main, folder)` makes the backup **identical to the main copy, row by row**. Differing or missing rows are copied from the main copy, and rows only in the backup are deleted. This is the user's rule: "the default folder wins".
     - A damaged backup is renamed `.damaged` and rebuilt with a full copy.
     - The backup stays one plain file (journal mode DELETE).
+    - A backup from before tags (schema 1) is still valid: only `sessions`/`meta` are required (`CORE_TABLES`), and `_mirror_rows` adds the missing tables. A restore uses `keep_extra=True`, so it never deletes the main copy's tags.
     - The function never raises; it returns a result dict.
   - **Safety exception:** if the main copy has **zero sessions** and the backup has some (new PC or reinstall), the backup is restored *into* the main copy (mode `restored`) instead of being wiped. Don't remove this.
   - When it syncs: at startup, when a timer run ends, when stopwatch time is added, on choose/"Back up now", on hide, at most every 5 min while running, and synchronously on quit.
@@ -95,9 +105,9 @@ Git repo: https://github.com/talhamahamud/studytimer (branch `main`, MIT license
   - Borderless (`overrideredirect`) with Windows 11 rounded corners and a border colour set through DWM.
   - It still gets a taskbar button through `WS_EX_APPWINDOW`.
   - It can be dragged from anywhere. Pin toggles always-on-top. Wheel over the top bar changes opacity (35–100%).
-- **Keys:** Space start/pause · R reset · L lap / +1 min · A add stopwatch time to today · S study tracker · T or Tab switch tab · C compact · P pin · ↑/↓ ±1 min · Enter edit time · Esc dismiss/exit compact · Ctrl+Q quit.
+- **Keys:** Space start/pause · R reset · L lap / +1 min · A add stopwatch time to today · S study tracker · G tags · T or Tab switch tab · C compact · P pin · ↑/↓ ±1 min · Enter edit time · Esc dismiss/exit compact · Ctrl+Q quit.
 - **Settings** are saved in `%APPDATA%\StudyTimer\settings.json`:
-  - Keys: `x, y, mode, duration, pinned, opacity, tray_hint_shown, backup_dir`.
+  - Keys: `x, y, mode, duration, pinned, opacity, tray_hint_shown, backup_dir, tags`.
   - `studytimer.db`, `chime.wav` and `icon.ico` are in the same folder.
 
 ## Design / theme: "Refined dark night"
@@ -155,13 +165,15 @@ The user disliked the first design (dark indigo with mint/lavender), mainly its 
 9. **Create every `PhotoImage` with `master=self.root`.** Otherwise it belongs to the first Tk root, and a second root (in tests) fails with "image doesn't exist".
 10. **`tk.Menu.tk_popup` blocks until the menu is dismissed.** Tests replace it (see `test_cloud_menu`) and call `menu.invoke()`.
 11. **Top-bar layout is tight** (`SEG_X, SEG_W = 10, 130`; icons at `FULL_W-18/-40/-62/-84`, 22 px hit areas). Recheck the spacing if you add an icon.
+12. **Tk sends key events to the focused widget**, and focus moves asynchronously. In tests, `pump()` after focusing an Entry before generating keys on it.
+13. **The time must not shake.** Segoe UI digits are proportional ("1" is ~16 px, others ~25 px at 48 px). Drawing the time as one centred string made it slide sideways on every frame (very visible on the running stopwatch, full and compact). `_place_digits` now draws one text item per character in fixed-width cells (`_cell_w`: every digit gets the widest digit's width), and picks the font size from that shape-only width. `dig_main`/`dig_suf`/`mini_main`/`mini_suf` are hidden holders of the plain text (tests read them); the visible items are in `_digit_cells`. Tests: `test_*_digits_stay_still`.
 
 ## Testing
 
 Always run the tests after a change. The user asked for every function to be double-checked.
 
 ```powershell
-python -m unittest tests.test_engine tests.test_db tests.test_tracker tests.test_ui   # 56 tests, ~20 s, opens real windows
+python -m unittest tests.test_engine tests.test_db tests.test_tracker tests.test_ui   # 77 tests, ~35 s, opens real windows
 $env:SHOTS="C:\some\folder"; python -m unittest tests.test_ui   # also saves PNG screenshots of each state
 ```
 
